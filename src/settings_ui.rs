@@ -143,6 +143,14 @@ extern "system" {
     fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
     fn BeginPaint(hwnd: *mut c_void, ps: *mut PaintStruct) -> *mut c_void;
     fn EndPaint(hwnd: *mut c_void, ps: *const PaintStruct) -> i32;
+    fn LoadImageW(
+        h_inst: *mut c_void,
+        name: *const u16,
+        img_type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> *mut c_void;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, count: i32, rect: *mut Rect, fmt: u32) -> i32;
     fn LoadCursorW(inst: *mut c_void, name: usize) -> *mut c_void;
     fn SetCursor(hcursor: *mut c_void) -> *mut c_void;
@@ -346,27 +354,6 @@ pub fn open_settings(
                 return;
             }
         }
-        let h_inst = GetModuleHandleW(ptr::null());
-        let cls = wide("VolumeyRSSettingsClass");
-        if !SETTINGS_CLASS_REG {
-            let wc = WndClassExW {
-                cb_size: std::mem::size_of::<WndClassExW>() as u32,
-                style: 0,
-                lpfn_wnd_proc: Some(settings_wnd_proc),
-                cb_cls_extra: 0,
-                cb_wnd_extra: 0,
-                h_instance: h_inst,
-                h_icon: ptr::null_mut(),
-                h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-                hbr_background: ptr::null_mut(),
-                lpsz_menu_name: ptr::null(),
-                lpsz_class_name: cls.as_ptr(),
-                h_icon_sm: ptr::null_mut(),
-            };
-            RegisterClassExW(&wc);
-            SETTINGS_CLASS_REG = true;
-        }
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
         let dpi = {
             let dc = GetDC(ptr::null_mut());
             if dc.is_null() {
@@ -377,6 +364,30 @@ pub fn open_settings(
                 if d > 0 { d as u32 } else { 96u32 }
             }
         };
+        let h_inst = GetModuleHandleW(ptr::null());
+        let cls = wide("VolumeyRSSettingsClass");
+        if !SETTINGS_CLASS_REG {
+            let sm_sz = ((16 * dpi) / 96).max(16) as i32;
+            let h_icon_big = LoadImageW(h_inst, 1usize as *const u16, 1, 0, 0, 0x0040 | 0x8000);
+            let h_icon_sm = LoadImageW(h_inst, 1usize as *const u16, 1, sm_sz, sm_sz, 0x8000);
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: 0,
+                lpfn_wnd_proc: Some(settings_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: h_icon_big,
+                h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: cls.as_ptr(),
+                h_icon_sm,
+            };
+            RegisterClassExW(&wc);
+            SETTINGS_CLASS_REG = true;
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
         let (cw, ch) = scaled_settings_client_size(dpi);
         let mut wr = Rect { left: 0, top: 0, right: cw, bottom: ch };
         AdjustWindowRectEx(&mut wr, style, 0, 0);

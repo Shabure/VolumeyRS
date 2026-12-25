@@ -2,7 +2,7 @@
 
 Lightweight native Rust port and alternative to **Volumey** - a fast Windows volume mixer, per-app volume control, audio device switcher, global hotkey manager, and OSD overlay built on pure Win32 API, WASAPI, IPolicyConfig, and GDI+ with zero external Rust crates.
 
-- Single portable executable: `~513 KB` (`525,312` bytes, no installer)
+- Single portable executable: `~542 KB` (`555,008` bytes, no installer)
 - Memory footprint: `~5-12 MB` RAM
 - Dependencies: built-in Windows system DLLs only (no .NET, no WPF, no extra runtime)
 - Config: portable `volumey_rs.ini` next to the `.exe` (auto-fallback to `%APPDATA%\VolumeyRS\`)
@@ -14,16 +14,16 @@ Lightweight native Rust port and alternative to **Volumey** - a fast Windows vol
 Get the latest single-file release (no installer required):
 
 - Latest release page: https://github.com/Shabure/VolumeyRS/releases/latest
-- Direct download (`v1.0.0`): https://github.com/Shabure/VolumeyRS/releases/download/v1.0.0/volumey-rs.exe
+- Direct download (`v1.0.1`): https://github.com/Shabure/VolumeyRS/releases/download/v1.0.1/volumey-rs.exe
 
-SHA-256 (`v1.0.0`): `ff42d093f56d7512b00c0d0dcbab9ccdae17c869519a14d39ba1ca9f90d1194f`
+SHA-256 (`v1.0.1`): `2089f16afe1ddae9e83bed900b3e4f4c39133e5c8febf639a819735bad544628`
 
 ## Comparison: Original Volumey vs volumey-rs
 
 | Feature | Original Volumey | volumey-rs |
 | --- | --- | --- |
 | Stack / runtime | C# / WPF / .NET | Pure Rust (Win32, WASAPI, GDI+) |
-| Distribution | Installer / multi-file app | Single portable `.exe` (`~513 KB`) |
+| Distribution | Installer / multi-file app | Single portable `.exe` (`~542 KB`) |
 | RAM usage | Higher (.NET / WPF runtime) | `~5-12 MB` |
 | External dependencies | .NET runtime / NuGet packages | Zero external crates, Windows DLLs only |
 | Config storage | App settings | Portable `volumey_rs.ini` + `%APPDATA%` fallback |
@@ -57,7 +57,7 @@ Output binary: `target\release\volumey-rs.exe`.
 
 **volumey-rs** - легкий **Volumey на Rust**, нативный **микшер громкости Windows** и **переключатель аудиоустройств** без установщика, .NET и сторонних зависимостей. Позволяет регулировать **громкость каждого приложения**, переключать вывод звука по **горячим клавишам**, отображать OSD-уведомления и работать прямо из системного трея.
 
-- Размер бинарника: около 513 KB (один файл `volumey-rs.exe`)
+- Размер бинарника: около 542 KB (один файл `volumey-rs.exe`)
 - Потребление RAM: около 5-12 MB
 - Зависимости: только встроенные системные DLL Windows (чистый Rust, без внешних крейтов)
 
