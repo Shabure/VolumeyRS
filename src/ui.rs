@@ -1,0 +1,2687 @@
+use crate::audio::{self, AudioDevice, AudioSession, DragCache};
+use crate::config::{
+    ini_path_next_to_exe, load_config, parse_hotkey, save_config, AppConfig, AppLang, OsdPosition,
+    MOD_NOREPEAT,
+};
+use crate::gdiplus::GpCanvas;
+use crate::settings_ui;
+use crate::theme::{apply_dwm_frame, effective_is_dark, is_light_taskbar, Palette};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const WM_NULL: u32 = 0x0000;
+const WM_DESTROY: u32 = 0x0002;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_TIMER: u32 = 0x0113;
+const WM_COMMAND: u32 = 0x0111;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_HOTKEY: u32 = 0x0312;
+const WM_APP: u32 = 0x8000;
+const WM_TRAY: u32 = WM_APP + 1;
+const HTCLIENT: u32 = 1;
+const TME_LEAVE: u32 = 0x0000_0002;
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
+
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 0x01;
+const NIF_ICON: u32 = 0x02;
+const NIF_TIP: u32 = 0x04;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SPI_GETWORKAREA: u32 = 0x0030;
+const TPM_RIGHTALIGN: u32 = 0x0008;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
+const TPM_RETURNCMD: u32 = 0x0100;
+const MF_STRING: u32 = 0x0000;
+const MF_SEPARATOR: u32 = 0x0800;
+const MF_CHECKED: u32 = 0x0008;
+const MF_GRAYED: u32 = 0x0001;
+const TRANSPARENT_BK: i32 = 1;
+const DT_LEFT: u32 = 0x0000;
+const DT_RIGHT: u32 = 0x0002;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_VCENTER: u32 = 0x0004;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_CENTER: u32 = 0x0001;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const SRCCOPY: u32 = 0x00CC_0020;
+const SHGFI_ICON: u32 = 0x0000_0100;
+const SHGFI_SMALLICON: u32 = 0x0000_0001;
+const DI_NORMAL: u32 = 0x0003;
+const VK_ESCAPE: usize = 0x1B;
+const IDC_ARROW: usize = 32512;
+const IDC_SIZEALL: usize = 32646;
+const IDC_HAND: usize = 32649;
+const MAX_ICON_CACHE: usize = 64;
+
+const HK_CYCLE_DEVICES: i32 = 1;
+const HK_OPEN_MIXER: i32 = 2;
+const HK_VOL_UP: i32 = 3;
+const HK_VOL_DOWN: i32 = 4;
+const HK_MUTE: i32 = 5;
+const HK_FG_UP: i32 = 6;
+const HK_FG_DOWN: i32 = 7;
+const HK_FG_MUTE: i32 = 8;
+const HK_APP_BASE: i32 = 100; // stride 3: up, down, mute
+const HK_DEV_BASE: i32 = 500; // stride 2: activate, mute
+
+const CMD_OPEN_MIXER: usize = 1001;
+const CMD_CYCLE_DEV: usize = 1002;
+const CMD_MUTE: usize = 1003;
+const CMD_SETTINGS: usize = 1004;
+const CMD_EDIT_INI: usize = 1005;
+const CMD_RELOAD_INI: usize = 1006;
+const CMD_EXIT: usize = 1007;
+const CMD_DEV_BASE: usize = 2000;
+
+const TIMER_OSD_HIDE: usize = 10;
+const TIMER_SMOKE_EXIT: usize = 11;
+const TIMER_TRAY_SYNC: usize = 12;
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: *mut c_void,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: *mut c_void,
+    dw_hover_time: u32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut c_void,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    h_wnd: *mut c_void,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: *mut c_void,
+    sz_tip: [u16; 128],
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: *mut c_void,
+    hbm_color: *mut c_void,
+}
+
+#[repr(C)]
+struct ShFileInfoW {
+    h_icon: *mut c_void,
+    i_icon: i32,
+    dw_attributes: u32,
+    sz_display_name: [u16; 260],
+    sz_type_name: [u16; 80],
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(hmod: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetTickCount64() -> u64;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        inst: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn SetWindowPos(hwnd: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
+    fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
+    fn BeginPaint(hwnd: *mut c_void, ps: *mut PaintStruct) -> *mut c_void;
+    fn EndPaint(hwnd: *mut c_void, ps: *const PaintStruct) -> i32;
+    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
+    fn RegisterWindowMessageW(s: *const u16) -> u32;
+    fn LoadCursorW(inst: *mut c_void, name: usize) -> *mut c_void;
+    fn SetCursor(hcursor: *mut c_void) -> *mut c_void;
+    fn TrackMouseEvent(tme: *mut TrackMouseEvent) -> i32;
+    fn GetSystemMetrics(idx: i32) -> i32;
+    fn CreateIconFromResourceEx(
+        presbits: *const u8,
+        dw_res_size: u32,
+        f_icon: i32,
+        dw_ver: u32,
+        cx_desired: i32,
+        cy_desired: i32,
+        flags: u32,
+    ) -> *mut c_void;
+    fn CreateIconIndirect(info: *const IconInfo) -> *mut c_void;
+    fn DestroyIcon(icon: *mut c_void) -> i32;
+    fn DrawIconEx(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        icon: *mut c_void,
+        cx: i32,
+        cy: i32,
+        step: u32,
+        brush: *mut c_void,
+        flags: u32,
+    ) -> i32;
+    fn CreatePopupMenu() -> *mut c_void;
+    fn DestroyMenu(menu: *mut c_void) -> i32;
+    fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, text: *const u16) -> i32;
+    fn TrackPopupMenu(
+        menu: *mut c_void,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: *mut c_void,
+        rect: *const Rect,
+    ) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
+    fn DrawTextW(hdc: *mut c_void, text: *const u16, count: i32, rect: *mut Rect, fmt: u32) -> i32;
+    fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseCapture() -> i32;
+    fn RegisterHotKey(hwnd: *mut c_void, id: i32, mods: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+    fn SetTimer(hwnd: *mut c_void, id: usize, ms: u32, func: *mut c_void) -> usize;
+    fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
+    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+    fn EnumDisplayMonitors(
+        hdc: *mut c_void,
+        lprc_clip: *const Rect,
+        lpfn_enum: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32,
+        dw_data: isize,
+    ) -> i32;
+    fn GetMonitorInfoW(h_mon: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> i32;
+    fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        bmi: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
+    fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: *const c_void) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn BitBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, rop: u32) -> i32;
+    fn SaveDC(hdc: *mut c_void) -> i32;
+    fn RestoreDC(hdc: *mut c_void, saved: i32) -> i32;
+    fn IntersectClipRect(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> *mut c_void;
+    fn GdiFlush() -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
+    fn SHGetFileInfoW(path: *const u16, attrs: u32, sfi: *mut ShFileInfoW, cb: u32, flags: u32) -> usize;
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> *mut c_void;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn in_rect(rc: Rect, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn set_dpi_aware() {
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !user32.is_null() {
+            let p = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+            if !p.is_null() {
+                type FnSetDpi = unsafe extern "system" fn(isize) -> i32;
+                let func: FnSetDpi = std::mem::transmute(p);
+                let _ = func(-4isize);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    h_mon: *mut c_void,
+    _hdc: *mut c_void,
+    _rc: *mut Rect,
+    data: isize,
+) -> i32 {
+    let list = &mut *(data as *mut Vec<Rect>);
+    let mut mi = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: Rect::default(),
+        rc_work: Rect::default(),
+        dw_flags: 0,
+    };
+    if GetMonitorInfoW(h_mon, &mut mi) != 0 {
+        list.push(mi.rc_work);
+    }
+    1
+}
+
+fn monitor_work_area(screen_index: usize) -> Rect {
+    let mut list: Vec<Rect> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            monitor_enum_proc,
+            &mut list as *mut Vec<Rect> as isize,
+        );
+    }
+    if let Some(&r) = list.get(screen_index) {
+        return r;
+    }
+    if let Some(&r) = list.first() {
+        return r;
+    }
+    let mut wa = Rect::default();
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0) };
+    wa
+}
+
+pub fn compute_osd_rect(wa: Rect, w: i32, h: i32, pos: OsdPosition, v_ind: i32, h_ind: i32) -> (i32, i32) {
+    match pos {
+        OsdPosition::TopLeft => (wa.left + h_ind, wa.top + v_ind),
+        OsdPosition::TopRight => (wa.right - w - h_ind, wa.top + v_ind),
+        OsdPosition::BottomLeft => (wa.left + h_ind, wa.bottom - h - v_ind),
+        OsdPosition::BottomRight => (wa.right - w - h_ind, wa.bottom - h - v_ind),
+    }
+}
+
+const VOLUME_GLYPHS: [u16; 5] = [
+    0xE74F, // Mute
+    0xE992, // Volume0
+    0xE993, // Volume1
+    0xE994, // Volume2
+    0xE995, // Volume3
+];
+
+// Original crisp Volumey tray icons extracted from Volumey.dll (read-only).
+// traydark = black glyphs (for LIGHT taskbar); traylight = white glyphs (for DARK taskbar).
+const ICO_DARK_MUTE: &[u8] = include_bytes!("../assets/icons/traydark/mute.ico");
+const ICO_DARK_LOW: &[u8] = include_bytes!("../assets/icons/traydark/low.ico");
+const ICO_DARK_MID: &[u8] = include_bytes!("../assets/icons/traydark/mid.ico");
+const ICO_DARK_HIGH: &[u8] = include_bytes!("../assets/icons/traydark/high.ico");
+const ICO_DARK_NODEV: &[u8] = include_bytes!("../assets/icons/traydark/no-device.ico");
+
+const ICO_LIGHT_MUTE: &[u8] = include_bytes!("../assets/icons/traylight/mute.ico");
+const ICO_LIGHT_LOW: &[u8] = include_bytes!("../assets/icons/traylight/low.ico");
+const ICO_LIGHT_MID: &[u8] = include_bytes!("../assets/icons/traylight/mid.ico");
+const ICO_LIGHT_HIGH: &[u8] = include_bytes!("../assets/icons/traylight/high.ico");
+const ICO_LIGHT_NODEV: &[u8] = include_bytes!("../assets/icons/traylight/no-device.ico");
+
+fn extract_ico_frame(ico: &[u8]) -> Option<&[u8]> {
+    if ico.len() < 22 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    if count < 1 {
+        return None;
+    }
+    let size = u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]]) as usize;
+    let offset = u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]) as usize;
+    if size == 0 || offset.checked_add(size)? > ico.len() {
+        return None;
+    }
+    Some(&ico[offset..offset + size])
+}
+
+fn load_embedded_tray_icon(ico: &[u8]) -> *mut c_void {
+    let Some(frame) = extract_ico_frame(ico) else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        CreateIconFromResourceEx(
+            frame.as_ptr(),
+            frame.len() as u32,
+            1,
+            0x0003_0000,
+            cx,
+            cy,
+            0,
+        )
+    }
+}
+
+pub fn icon_index_for_volume(muted: bool, vol_0_100: u32) -> usize {
+    if muted {
+        0
+    } else if vol_0_100 == 0 {
+        1
+    } else if vol_0_100 <= 33 {
+        2
+    } else if vol_0_100 <= 66 {
+        3
+    } else {
+        4
+    }
+}
+
+fn make_mdl2_glyph_icon(glyph: u16, light_taskbar: bool) -> *mut c_void {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) };
+    let font_h = -((size as f32 * 0.85).round() as i32).max(12);
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: size,
+            bi_height: -size,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    unsafe {
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if hbm_color.is_null() || bits.is_null() {
+            return ptr::null_mut();
+        }
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+        px.fill(0);
+
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let old_bm = SelectObject(dc, hbm_color);
+        let font = CreateFontW(
+            font_h,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            4,
+            0,
+            wide("Segoe MDL2 Assets").as_ptr(),
+        );
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT_BK);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let mut rc = Rect { left: 0, top: 0, right: size, bottom: size };
+        let glyph_buf = [glyph];
+        DrawTextW(dc, glyph_buf.as_ptr(), 1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let _ = GdiFlush();
+
+        for pixel in px.iter_mut() {
+            let alpha = *pixel & 0xFF;
+            if light_taskbar {
+                *pixel = alpha << 24;
+            } else {
+                *pixel = (alpha << 24) | (alpha << 16) | (alpha << 8) | alpha;
+            }
+        }
+
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bm);
+        DeleteObject(font);
+        DeleteDC(dc);
+
+        let mask_bytes = vec![0u8; ((size * size + 7) / 8) as usize];
+        let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr() as *const c_void);
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
+        let info = IconInfo { f_icon: 1, x_hotspot: 0, y_hotspot: 0, hbm_mask, hbm_color };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+        icon
+    }
+}
+
+fn build_volume_icons(light_taskbar: bool) -> [*mut c_void; 6] {
+    let embedded: [&[u8]; 6] = if light_taskbar {
+        [ICO_DARK_MUTE, ICO_DARK_LOW, ICO_DARK_LOW, ICO_DARK_MID, ICO_DARK_HIGH, ICO_DARK_NODEV]
+    } else {
+        [ICO_LIGHT_MUTE, ICO_LIGHT_LOW, ICO_LIGHT_LOW, ICO_LIGHT_MID, ICO_LIGHT_HIGH, ICO_LIGHT_NODEV]
+    };
+    let mut out = [ptr::null_mut(); 6];
+    for (i, ico) in embedded.iter().enumerate() {
+        let mut h = load_embedded_tray_icon(ico);
+        if h.is_null() {
+            let g = if i < 5 { VOLUME_GLYPHS[i] } else { 0xE74F };
+            h = make_mdl2_glyph_icon(g, light_taskbar);
+        }
+        out[i] = h;
+    }
+    out
+}
+
+fn destroy_volume_icons(icons: &mut [*mut c_void; 6]) {
+    for h in icons.iter_mut() {
+        if !h.is_null() {
+            unsafe { DestroyIcon(*h) };
+            *h = ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DragTarget {
+    Master,
+    Session(String),
+    WindowMove(i32, i32), // cursor offset inside window
+}
+
+#[derive(Clone)]
+enum HitKind {
+    HeaderSettings,
+    DevicePill(String),
+    MasterMute,
+    MasterSlider,
+    SessionMute(String),
+    SessionSlider(String),
+    HeaderDrag,
+}
+
+struct HitRect {
+    rc: Rect,
+    kind: HitKind,
+}
+
+struct AppState {
+    cfg: AppConfig,
+    tray_hwnd: *mut c_void,
+    popup_hwnd: *mut c_void,
+    osd_hwnd: *mut c_void,
+    icons: [*mut c_void; 6],
+    dev_icon_cache: HashMap<u16, *mut c_void>,
+    light_taskbar: bool,
+    dark_popup: bool,
+    last_icon_key: (u16, bool, bool), // (glyph, muted, light_taskbar)
+    last_tray_tip: String,
+    taskbar_created_msg: u32,
+    devices: Vec<AudioDevice>,
+    sessions: Vec<AudioSession>,
+    selected_dev_id: Option<String>,
+    master_vol: u32,
+    master_muted: bool,
+    hits: Vec<HitRect>,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    tracking_mouse: bool,
+    drag: Option<(DragTarget, Rect)>,
+    drag_cache: DragCache,
+    scroll_y: i32,
+    max_scroll: i32,
+    sessions_clip_rc: Rect,
+    app_icons: HashMap<String, *mut c_void>,
+    osd_text: String,
+    hotkey_failures: Vec<String>,
+    last_deactivate_tick: u64,
+    last_self_osd_tick: u64,
+    last_synced_vol_state: Option<(String, u32, bool)>,
+}
+
+static mut STATE: *mut AppState = ptr::null_mut();
+static SMOKE_MODE: AtomicBool = AtomicBool::new(false);
+
+fn draw_glyph(hdc: *mut c_void, font_mdl2: *mut c_void, prev_font: *mut c_void, glyph: u16, mut rc: Rect, col: u32) {
+    unsafe {
+        SelectObject(hdc, font_mdl2);
+        SetTextColor(hdc, col);
+        let buf = [glyph];
+        DrawTextW(hdc, buf.as_ptr(), 1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, prev_font);
+    }
+}
+
+fn draw_text_line(hdc: *mut c_void, text: &str, mut rc: Rect, col: u32, fmt: u32) {
+    unsafe {
+        SetTextColor(hdc, col);
+        let w = wide(text);
+        DrawTextW(hdc, w.as_ptr(), (w.len() as i32) - 1, &mut rc, fmt | DT_SINGLELINE | DT_VCENTER);
+    }
+}
+
+fn draw_fluent_slider(
+    gp: Option<&GpCanvas>,
+    track_rc: Rect,
+    vol: u32,
+    muted: bool,
+    hovered: bool,
+    pal: &Palette,
+    s: f32,
+) {
+    let sc = |v: i32| ((v as f32) * s).round() as f32;
+    let cy = ((track_rc.top + track_rc.bottom) as f32) * 0.5;
+    let x0 = track_rc.left as f32;
+    let total_w = (track_rc.right - track_rc.left).max(1) as f32;
+    let th = sc(4);
+    let ty = cy - th * 0.5;
+    let pct = (vol.min(100) as f32) / 100.0;
+    let fill_w = (total_w * pct).max(0.0);
+    let fill_col = if muted { pal.danger.argb(220) } else { pal.accent.argb(255) };
+
+    if let Some(g) = gp {
+        g.fill_round_rect(x0, ty, total_w, th, th * 0.5, pal.track.argb(255));
+        if fill_w > 0.5 {
+            g.fill_round_rect(x0, ty, fill_w, th, th * 0.5, fill_col);
+        }
+        let thumb_cx = x0 + fill_w;
+        let outer_r = if hovered { 9.5 * s } else { 8.0 * s };
+        let inner_r = if hovered { 5.5 * s } else { 4.0 * s };
+        g.fill_circle(thumb_cx, cy, outer_r, pal.thumb_ring.argb(255));
+        let ring_col = if hovered {
+            if muted { pal.danger.argb(220) } else { pal.accent.argb(200) }
+        } else {
+            pal.border.argb(255)
+        };
+        g.stroke_circle(thumb_cx, cy, outer_r, if hovered { 1.4 } else { 1.0 }, ring_col);
+        g.fill_circle(thumb_cx, cy, inner_r, fill_col);
+    }
+}
+
+fn render_popup_surface(
+    hdc: *mut c_void,
+    w: i32,
+    h: i32,
+    s: f32,
+    cfg: &AppConfig,
+    pal: &Palette,
+    devices: &[AudioDevice],
+    selected_dev_id: Option<&str>,
+    master_vol: u32,
+    master_muted: bool,
+    sessions: &[AudioSession],
+    scroll_y: i32,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    hotkey_failures: &[String],
+    icon_lookup: &mut dyn FnMut(&str) -> *mut c_void,
+) -> (Vec<HitRect>, i32, Rect) {
+    let sc = |v: i32| ((v as f32) * s).round() as i32;
+    let is_en = cfg.language == AppLang::En;
+    let t = |ru: &'static str, en: &'static str| if is_en { en } else { ru };
+    let mut hits = Vec::new();
+
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT_BK);
+        let f_title = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        let f_body = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        let f_small = CreateFontW(-sc(11), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        let f_mdl2 = CreateFontW(-sc(16), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe MDL2 Assets").as_ptr());
+        let f_mdl2_sm = CreateFontW(-sc(11), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe MDL2 Assets").as_ptr());
+        let f_old = SelectObject(hdc, f_body);
+
+        let gp = GpCanvas::from_hdc(hdc);
+        if let Some(ref g) = gp {
+            g.fill_rect(0.0, 0.0, w as f32, h as f32, pal.bg.argb(255));
+            g.stroke_round_rect(0.5, 0.5, (w - 1) as f32, (h - 1) as f32, sc(10) as f32, 1.0, pal.border.argb(255));
+        }
+
+        let pad = sc(14);
+        let inner_w = w - pad * 2;
+        let mut y = sc(10);
+
+        // Header bar (draggable + Settings gear + optional hotkey warning badge)
+        let hdr_h = sc(30);
+        SelectObject(hdc, f_title);
+        draw_text_line(
+            hdc,
+            t("Микшер громкости", "Volume Mixer"),
+            Rect { left: pad, top: y, right: w - pad - sc(68), bottom: y + hdr_h },
+            pal.text.colorref(),
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        if !hotkey_failures.is_empty() {
+            let wrc = Rect { left: w - pad - sc(66), top: y + sc(4), right: w - pad - sc(38), bottom: y + hdr_h - sc(4) };
+            if let Some(ref g) = gp {
+                g.fill_round_rect(wrc.left as f32, wrc.top as f32, (wrc.right - wrc.left) as f32, (wrc.bottom - wrc.top) as f32, sc(6) as f32, pal.danger_bg.argb(255));
+            }
+            draw_glyph(hdc, f_mdl2_sm, f_title, 0xE7BA, wrc, pal.danger.colorref());
+        }
+        let gear_rc = Rect { left: w - pad - sc(32), top: y + sc(1), right: w - pad, bottom: y + hdr_h - sc(1) };
+        let gear_idx = hits.len();
+        hits.push(HitRect { rc: gear_rc, kind: HitKind::HeaderSettings });
+        let g_hov = hover_idx == Some(gear_idx);
+        let g_prs = pressed_idx == Some(gear_idx);
+        if let Some(ref g) = gp {
+            let gbg = if g_prs {
+                pal.header_btn_pressed.argb(255)
+            } else if g_hov {
+                pal.header_btn_hover.argb(255)
+            } else {
+                pal.header_btn_bg.argb(255)
+            };
+            let gbc = if g_prs {
+                pal.accent.argb(255)
+            } else if g_hov {
+                pal.border_hover.argb(255)
+            } else {
+                pal.border.argb(255)
+            };
+            g.fill_round_rect(gear_rc.left as f32, gear_rc.top as f32, sc(32) as f32, (gear_rc.bottom - gear_rc.top) as f32, sc(6) as f32, gbg);
+            g.stroke_round_rect(gear_rc.left as f32, gear_rc.top as f32, sc(32) as f32, (gear_rc.bottom - gear_rc.top) as f32, sc(6) as f32, if g_prs { 1.4 } else if g_hov { 1.3 } else { 1.0 }, gbc);
+        }
+        draw_glyph(hdc, f_mdl2, f_body, 0xE713, gear_rc, pal.text.colorref());
+        hits.push(HitRect {
+            rc: Rect { left: pad, top: y, right: w - pad - sc(36), bottom: y + hdr_h },
+            kind: HitKind::HeaderDrag,
+        });
+        y += hdr_h + sc(8);
+
+        let draw_devices = |hits: &mut Vec<HitRect>, y_start: i32| -> i32 {
+            let mut cy = y_start;
+            let visible_rows = ((devices.len() + 1) / 2).clamp(1, 5) as i32;
+            let max_show = (visible_rows * 2) as usize;
+            let gap = sc(8);
+            let col_w = (inner_w - gap) / 2;
+            let pill_h = sc(34);
+            for (i, dev) in devices.iter().take(max_show).enumerate() {
+                let col = (i % 2) as i32;
+                let row = (i / 2) as i32;
+                let x = pad + col * (col_w + gap);
+                let dy = cy + row * (pill_h + sc(6));
+                let rc = Rect { left: x, top: dy, right: x + col_w, bottom: dy + pill_h };
+                let active = selected_dev_id == Some(dev.id.as_str()) || (selected_dev_id.is_none() && dev.is_default);
+                let h_idx = hits.len();
+                hits.push(HitRect { rc, kind: HitKind::DevicePill(dev.id.clone()) });
+                let is_hov = hover_idx == Some(h_idx);
+                let is_prs = pressed_idx == Some(h_idx);
+                if let Some(ref g) = gp {
+                    let bg = if is_prs {
+                        pal.header_btn_pressed.argb(255)
+                    } else if active {
+                        if is_hov { pal.card_selected_hover.argb(255) } else { pal.card_selected.argb(255) }
+                    } else if is_hov {
+                        pal.card_hover.argb(255)
+                    } else {
+                        pal.card.argb(255)
+                    };
+                    let bcol = if is_prs || active {
+                        pal.accent.argb(255)
+                    } else if is_hov {
+                        pal.border_hover.argb(255)
+                    } else {
+                        pal.border.argb(255)
+                    };
+                    let bw = if is_prs { 1.4 } else if active || is_hov { 1.3 } else { 1.0 };
+                    g.fill_round_rect(rc.left as f32, rc.top as f32, col_w as f32, pill_h as f32, sc(7) as f32, bg);
+                    g.stroke_round_rect(rc.left as f32, rc.top as f32, col_w as f32, pill_h as f32, sc(7) as f32, bw, bcol);
+                }
+                let icon_rc = Rect { left: rc.left + sc(6), top: rc.top, right: rc.left + sc(28), bottom: rc.bottom };
+                draw_glyph(hdc, f_mdl2, f_body, dev.glyph, icon_rc, if active { pal.accent.colorref() } else if is_hov { pal.text.colorref() } else { pal.text_dim.colorref() });
+                SelectObject(hdc, f_small);
+                draw_text_line(
+                    hdc,
+                    &dev.name,
+                    Rect { left: rc.left + sc(30), top: rc.top, right: rc.right - sc(8), bottom: rc.bottom },
+                    if active || is_hov { pal.text.colorref() } else { pal.text_dim.colorref() },
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, f_body);
+            }
+            cy += visible_rows * (pill_h + sc(6)) + sc(4);
+            cy
+        };
+
+        let draw_master = |hits: &mut Vec<HitRect>, y_start: i32| -> i32 {
+            let mh = sc(62);
+            let mrc = Rect { left: pad, top: y_start, right: w - pad, bottom: y_start + mh };
+            let mute_rc = Rect { left: mrc.left + sc(8), top: mrc.top + sc(16), right: mrc.left + sc(38), bottom: mrc.top + sc(46) };
+            let m_idx = hits.len();
+            hits.push(HitRect { rc: mute_rc, kind: HitKind::MasterMute });
+            let slider_rc = Rect { left: mrc.left + sc(48), top: mrc.top + sc(30), right: mrc.right - sc(16), bottom: mrc.top + sc(52) };
+            let s_idx = hits.len();
+            hits.push(HitRect { rc: slider_rc, kind: HitKind::MasterSlider });
+            let m_hov = hover_idx == Some(m_idx);
+            let m_prs = pressed_idx == Some(m_idx);
+            let s_hov = hover_idx == Some(s_idx) || pressed_idx == Some(s_idx);
+            let master_active = m_hov || m_prs || s_hov;
+            if let Some(ref g) = gp {
+                g.fill_round_rect(mrc.left as f32, mrc.top as f32, inner_w as f32, mh as f32, sc(8) as f32, pal.card.argb(255));
+                g.stroke_round_rect(mrc.left as f32, mrc.top as f32, inner_w as f32, mh as f32, sc(8) as f32, if master_active { 1.1 } else { 1.0 }, if master_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+            }
+            let dev_label = devices
+                .iter()
+                .find(|d| Some(d.id.as_str()) == selected_dev_id)
+                .map(|d| d.name.as_str())
+                .unwrap_or_else(|| t("Общая громкость", "Master Volume"));
+            SelectObject(hdc, f_title);
+            draw_text_line(
+                hdc,
+                dev_label,
+                Rect { left: mrc.left + sc(44), top: mrc.top + sc(7), right: mrc.right - sc(54), bottom: mrc.top + sc(27) },
+                pal.text.colorref(),
+                DT_LEFT | DT_END_ELLIPSIS,
+            );
+            let pct_txt = if master_muted {
+                t("Выкл", "Mute").to_string()
+            } else {
+                format!("{master_vol}%")
+            };
+            SelectObject(hdc, f_body);
+            draw_text_line(
+                hdc,
+                &pct_txt,
+                Rect { left: mrc.right - sc(54), top: mrc.top + sc(7), right: mrc.right - sc(12), bottom: mrc.top + sc(27) },
+                if master_muted { pal.danger.colorref() } else if master_active { pal.text.colorref() } else { pal.text_dim.colorref() },
+                DT_RIGHT,
+            );
+            if let Some(ref g) = gp {
+                let mbg = if m_prs {
+                    if master_muted { pal.danger_bg.argb(255) } else { pal.header_btn_pressed.argb(255) }
+                } else if master_muted {
+                    if m_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) }
+                } else if m_hov {
+                    pal.header_btn_hover.argb(255)
+                } else {
+                    pal.header_btn_bg.argb(255)
+                };
+                let mbc = if m_prs {
+                    if master_muted { pal.danger.argb(255) } else { pal.accent.argb(255) }
+                } else if m_hov {
+                    if master_muted { pal.danger.argb(255) } else { pal.border_hover.argb(255) }
+                } else {
+                    pal.border.argb(255)
+                };
+                g.fill_round_rect(mute_rc.left as f32, mute_rc.top as f32, sc(30) as f32, sc(30) as f32, sc(6) as f32, mbg);
+                g.stroke_round_rect(mute_rc.left as f32, mute_rc.top as f32, sc(30) as f32, sc(30) as f32, sc(6) as f32, if m_prs { 1.4 } else if m_hov { 1.3 } else { 1.0 }, mbc);
+            }
+            let glyph = VOLUME_GLYPHS[icon_index_for_volume(master_muted, master_vol)];
+            draw_glyph(hdc, f_mdl2, f_body, glyph, mute_rc, if master_muted { pal.danger.colorref() } else { pal.text.colorref() });
+
+            draw_fluent_slider(gp.as_ref(), slider_rc, master_vol, master_muted, s_hov, pal, s);
+            y_start + mh + sc(10)
+        };
+
+        if !cfg.device_view_at_bottom {
+            y = draw_devices(&mut hits, y);
+        }
+        y = draw_master(&mut hits, y);
+
+        let bottom_reserve = if cfg.device_view_at_bottom {
+            let visible_rows = ((devices.len() + 1) / 2).clamp(1, 5) as i32;
+            visible_rows * sc(40) + sc(18)
+        } else {
+            sc(14)
+        };
+
+        let clip_rc = Rect {
+            left: pad,
+            top: y,
+            right: w - pad,
+            bottom: (h - bottom_reserve).max(y + sc(48)),
+        };
+        let row_h = sc(48);
+        let row_gap = sc(6);
+        let total_sess_h = (sessions.len() as i32) * (row_h + row_gap);
+        let view_h = clip_rc.bottom - clip_rc.top;
+        let max_scroll = (total_sess_h - view_h).max(0);
+        let clamped_scroll = scroll_y.clamp(0, max_scroll);
+
+        // Hard clip scrollable session list so scrolled cards NEVER paint over Master or Devices.
+        let saved = SaveDC(hdc);
+        IntersectClipRect(hdc, clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom);
+
+        let mut sy = clip_rc.top - clamped_scroll;
+        for sess in sessions {
+            let src = Rect { left: clip_rc.left, top: sy, right: clip_rc.right - if max_scroll > 0 { sc(8) } else { 0 }, bottom: sy + row_h };
+            if src.bottom > clip_rc.top && src.top < clip_rc.bottom {
+                let mute_rc = Rect { left: src.left + sc(8), top: src.top + sc(9), right: src.left + sc(38), bottom: src.top + sc(39) };
+                let m_idx = if src.top >= clip_rc.top - sc(8) && src.bottom <= clip_rc.bottom + sc(8) {
+                    let idx = hits.len();
+                    hits.push(HitRect { rc: mute_rc, kind: HitKind::SessionMute(sess.key.clone()) });
+                    Some(idx)
+                } else {
+                    None
+                };
+                let slider_rc = Rect { left: src.left + sc(48), top: src.top + sc(23), right: src.right - sc(14), bottom: src.top + sc(42) };
+                let s_idx = if slider_rc.top >= clip_rc.top && slider_rc.bottom <= clip_rc.bottom {
+                    let idx = hits.len();
+                    hits.push(HitRect { rc: slider_rc, kind: HitKind::SessionSlider(sess.key.clone()) });
+                    Some(idx)
+                } else {
+                    None
+                };
+                let m_hov = m_idx.is_some() && hover_idx == m_idx;
+                let m_prs = m_idx.is_some() && pressed_idx == m_idx;
+                let s_hov = s_idx.is_some() && (hover_idx == s_idx || pressed_idx == s_idx);
+                let row_active = m_hov || m_prs || s_hov;
+
+                if let Some(ref g) = gp {
+                    g.fill_round_rect(src.left as f32, src.top as f32, (src.right - src.left) as f32, row_h as f32, sc(8) as f32, pal.card.argb(255));
+                    g.stroke_round_rect(src.left as f32, src.top as f32, (src.right - src.left) as f32, row_h as f32, sc(8) as f32, if row_active { 1.1 } else { 1.0 }, if row_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                }
+
+                // Always draw rounded tactile plate behind both app icons (e.g. Firefox) and MDL2 glyphs.
+                if let Some(ref g) = gp {
+                    let tile_bg = if m_prs {
+                        if sess.muted { pal.danger_bg.argb(255) } else { pal.header_btn_pressed.argb(255) }
+                    } else if sess.muted {
+                        if m_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) }
+                    } else if m_hov {
+                        pal.header_btn_hover.argb(255)
+                    } else {
+                        pal.header_btn_bg.argb(255)
+                    };
+                    let tile_bc = if m_prs {
+                        if sess.muted { pal.danger.argb(255) } else { pal.accent.argb(255) }
+                    } else if m_hov {
+                        if sess.muted { pal.danger.argb(255) } else { pal.border_hover.argb(255) }
+                    } else {
+                        pal.border.argb(255)
+                    };
+                    g.fill_round_rect(mute_rc.left as f32, mute_rc.top as f32, sc(30) as f32, sc(30) as f32, sc(6) as f32, tile_bg);
+                    g.stroke_round_rect(mute_rc.left as f32, mute_rc.top as f32, sc(30) as f32, sc(30) as f32, sc(6) as f32, if m_prs { 1.4 } else if m_hov { 1.3 } else { 1.0 }, tile_bc);
+                }
+
+                let hicon = icon_lookup(&sess.exe_path);
+                if !hicon.is_null() {
+                    DrawIconEx(hdc, mute_rc.left + sc(6), mute_rc.top + sc(6), hicon, sc(18), sc(18), 0, ptr::null_mut(), DI_NORMAL);
+                    if sess.muted {
+                        // Clear red mute badge overlay on app icon
+                        if let Some(ref g) = gp {
+                            g.fill_circle((mute_rc.right - sc(4)) as f32, (mute_rc.bottom - sc(4)) as f32, sc(7) as f32, pal.danger.argb(255));
+                        }
+                        let brc = Rect { left: mute_rc.right - sc(11), top: mute_rc.bottom - sc(11), right: mute_rc.right + sc(3), bottom: mute_rc.bottom + sc(3) };
+                        draw_glyph(hdc, f_mdl2_sm, f_body, 0xE74F, brc, 0x00FF_FFFF);
+                    }
+                } else {
+                    let g_code = if sess.muted { 0xE74F } else if sess.is_system_sounds { 0xE767 } else { 0xE8D6 };
+                    draw_glyph(hdc, f_mdl2, f_body, g_code, mute_rc, if sess.muted { pal.danger.colorref() } else { pal.text.colorref() });
+                }
+
+                SelectObject(hdc, f_body);
+                draw_text_line(
+                    hdc,
+                    &sess.display_name,
+                    Rect { left: src.left + sc(44), top: src.top + sc(4), right: src.right - sc(50), bottom: src.top + sc(23) },
+                    pal.text.colorref(),
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+                let pct = if sess.muted { t("Выкл", "Mute").to_string() } else { format!("{}%", sess.volume) };
+                SelectObject(hdc, f_small);
+                draw_text_line(
+                    hdc,
+                    &pct,
+                    Rect { left: src.right - sc(50), top: src.top + sc(4), right: src.right - sc(12), bottom: src.top + sc(23) },
+                    if sess.muted { pal.danger.colorref() } else if row_active { pal.text.colorref() } else { pal.text_dim.colorref() },
+                    DT_RIGHT,
+                );
+                SelectObject(hdc, f_body);
+
+                draw_fluent_slider(
+                    gp.as_ref(),
+                    slider_rc,
+                    sess.volume,
+                    sess.muted,
+                    s_hov,
+                    pal,
+                    s,
+                );
+            }
+            sy += row_h + row_gap;
+        }
+        RestoreDC(hdc, saved);
+
+        if max_scroll > 0 {
+            let track_x = (clip_rc.right - sc(4)) as f32;
+            let frac = (view_h as f32) / (total_sess_h as f32);
+            let thumb_h = ((view_h as f32) * frac).max(sc(20) as f32);
+            let thumb_y = clip_rc.top as f32 + ((clamped_scroll as f32) / (max_scroll as f32)) * (view_h as f32 - thumb_h);
+            if let Some(ref g) = gp {
+                g.fill_round_rect(track_x, thumb_y, sc(3) as f32, thumb_h, sc(2) as f32, pal.scrollbar.argb(200));
+            }
+        }
+
+        if cfg.device_view_at_bottom {
+            let _ = draw_devices(&mut hits, clip_rc.bottom + sc(10));
+        }
+
+        drop(gp);
+        SelectObject(hdc, f_old);
+        DeleteObject(f_title);
+        DeleteObject(f_body);
+        DeleteObject(f_small);
+        DeleteObject(f_mdl2);
+        DeleteObject(f_mdl2_sm);
+        (hits, max_scroll, clip_rc)
+    }
+}
+
+/// Renders realistic Light or Dark Fluent popup preview directly to a 32-bit BMP file for visual QA.
+pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
+    let w = 400i32;
+    let h = 390i32;
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut cfg = AppConfig::default();
+    cfg.window_width = w;
+    let pal = Palette::for_mode(dark);
+    let devices = vec![
+        AudioDevice {
+            id: "dev1".to_string(),
+            name: "Динамики (HD Audio)".to_string(),
+            is_default: true,
+            volume: 68,
+            muted: false,
+            glyph: 0xE7F5,
+        },
+        AudioDevice {
+            id: "dev2".to_string(),
+            name: "Колонка BT (Stereo)".to_string(),
+            is_default: false,
+            volume: 42,
+            muted: false,
+            glyph: 0xE702,
+        },
+    ];
+    let sessions = vec![
+        AudioSession {
+            key: "firefox".to_string(),
+            display_name: "Firefox".to_string(),
+            exe_path: String::new(),
+            is_system_sounds: false,
+            is_music: false,
+            active: true,
+            volume: 82,
+            muted: false,
+        },
+        AudioSession {
+            key: "discord".to_string(),
+            display_name: "Discord".to_string(),
+            exe_path: String::new(),
+            is_system_sounds: false,
+            is_music: false,
+            active: true,
+            volume: 35,
+            muted: true,
+        },
+        AudioSession {
+            key: "sys".to_string(),
+            display_name: "Системные звуки".to_string(),
+            exe_path: String::new(),
+            is_system_sounds: true,
+            is_music: false,
+            active: false,
+            volume: 50,
+            muted: false,
+        },
+    ];
+    unsafe {
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let bm = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if bm.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return Err("CreateDIBSection failed".to_string());
+        }
+        let old = SelectObject(dc, bm);
+        let mut null_icon = |_p: &str| ptr::null_mut();
+        // Show Firefox row mute tile hovered (hit index 6: 0=gear, 1=drag, 2..3=devices, 4=master mute, 5=master slider, 6=firefox mute).
+        let _ = render_popup_surface(
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, Some(6), None, &[], &mut null_icon,
+        );
+        let _ = GdiFlush();
+
+        let pixel_bytes = (w * h * 4) as usize;
+        let raw = std::slice::from_raw_parts(bits as *const u8, pixel_bytes);
+        let file_size = 54 + pixel_bytes;
+        let mut bmp = Vec::with_capacity(file_size);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&(-h).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(raw);
+
+        SelectObject(dc, old);
+        DeleteObject(bm);
+        DeleteDC(dc);
+
+        let mut f = File::create(path).map_err(|e| format!("create bmp: {e}"))?;
+        f.write_all(&bmp).map_err(|e| format!("write bmp: {e}"))?;
+    }
+    Ok(())
+}
+
+impl AppState {
+    fn clear_dev_icon_cache(&mut self) {
+        for (_, h) in self.dev_icon_cache.drain() {
+            if !h.is_null() {
+                unsafe { DestroyIcon(h) };
+            }
+        }
+    }
+
+    fn free_all_icons(&mut self) {
+        for (_, h) in self.app_icons.drain() {
+            if !h.is_null() {
+                unsafe { DestroyIcon(h) };
+            }
+        }
+        self.clear_dev_icon_cache();
+    }
+
+    fn load_app_icon(&mut self, exe_path: &str) -> *mut c_void {
+        if exe_path.is_empty() {
+            return ptr::null_mut();
+        }
+        if let Some(&h) = self.app_icons.get(exe_path) {
+            return h;
+        }
+        if self.app_icons.len() >= MAX_ICON_CACHE {
+            if let Some(k) = self.app_icons.keys().next().cloned() {
+                if let Some(h) = self.app_icons.remove(&k) {
+                    if !h.is_null() {
+                        unsafe { DestroyIcon(h) };
+                    }
+                }
+            }
+        }
+        let mut sfi = ShFileInfoW {
+            h_icon: ptr::null_mut(),
+            i_icon: 0,
+            dw_attributes: 0,
+            sz_display_name: [0; 260],
+            sz_type_name: [0; 80],
+        };
+        let wp = wide(exe_path);
+        let ok = unsafe {
+            SHGetFileInfoW(wp.as_ptr(), 0, &mut sfi, std::mem::size_of::<ShFileInfoW>() as u32, SHGFI_ICON | SHGFI_SMALLICON)
+        };
+        let icon = if ok != 0 { sfi.h_icon } else { ptr::null_mut() };
+        self.app_icons.insert(exe_path.to_string(), icon);
+        icon
+    }
+
+    fn get_tray_icon_handle(&mut self) -> (*mut c_void, u16) {
+        if self.devices.is_empty() && !self.icons[5].is_null() {
+            return (self.icons[5], 0xE74F);
+        }
+        if self.cfg.display_device_icon_at_tray && !self.master_muted {
+            let glyph = self
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.glyph)
+                .unwrap_or(0xE7F5);
+            let h = *self.dev_icon_cache.entry(glyph).or_insert_with(|| make_mdl2_glyph_icon(glyph, self.light_taskbar));
+            if !h.is_null() {
+                return (h, glyph);
+            }
+        }
+        let idx = icon_index_for_volume(self.master_muted, self.master_vol);
+        (self.icons[idx], VOLUME_GLYPHS[idx])
+    }
+
+    fn refresh_audio(&mut self, rebuild_drag_cache: bool) {
+        self.devices = audio::list_playback_devices().unwrap_or_default();
+        if self.selected_dev_id.is_none()
+            || !self.devices.iter().any(|d| Some(&d.id) == self.selected_dev_id.as_ref())
+        {
+            self.selected_dev_id = self
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .or_else(|| self.devices.first())
+                .map(|d| d.id.clone());
+        }
+        let dev_ref = self.selected_dev_id.as_deref();
+        let (v, m) = audio::get_master_volume_mute(dev_ref).unwrap_or((0, false));
+        self.master_vol = v;
+        self.master_muted = m;
+        self.sessions = audio::list_sessions(dev_ref, &self.cfg).unwrap_or_default();
+        if rebuild_drag_cache {
+            self.drag_cache = DragCache::build(dev_ref);
+        }
+        self.update_tray_icon(false);
+    }
+
+    fn update_tray_icon(&mut self, force_add: bool) {
+        let def_name = self
+            .devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.as_str())
+            .unwrap_or("Audio");
+        let tip = if self.master_muted {
+            if self.cfg.language == AppLang::En {
+                format!("volumey-rs: Muted | {def_name}")
+            } else {
+                format!("volumey-rs: Без звука | {def_name}")
+            }
+        } else {
+            format!("volumey-rs: {}% | {def_name}", self.master_vol)
+        };
+        let mut sz_tip = [0u16; 128];
+        for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+            sz_tip[i] = ch;
+        }
+        let (icon, glyph) = self.get_tray_icon_handle();
+        let next_key = (glyph, self.master_muted, self.light_taskbar);
+        if !force_add && self.last_icon_key == next_key && self.last_tray_tip == tip {
+            return;
+        }
+        self.last_icon_key = next_key;
+        self.last_tray_tip = tip;
+        let nid = NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            h_wnd: self.tray_hwnd,
+            u_id: 1,
+            u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            u_callback_message: WM_TRAY,
+            h_icon: icon,
+            sz_tip,
+        };
+        unsafe {
+            Shell_NotifyIconW(if force_add { NIM_ADD } else { NIM_MODIFY }, &nid);
+        }
+    }
+
+    fn unregister_hotkeys(&self) {
+        for id in HK_CYCLE_DEVICES..=HK_FG_MUTE {
+            unsafe { UnregisterHotKey(self.tray_hwnd, id) };
+        }
+        for i in 0..self.cfg.app_hotkeys.len() {
+            for off in 0..3 {
+                unsafe { UnregisterHotKey(self.tray_hwnd, HK_APP_BASE + (i as i32) * 3 + off) };
+            }
+        }
+        for i in 0..self.cfg.device_hotkeys.len() {
+            for off in 0..2 {
+                unsafe { UnregisterHotKey(self.tray_hwnd, HK_DEV_BASE + (i as i32) * 2 + off) };
+            }
+        }
+    }
+
+    fn register_one_hk(&mut self, id: i32, label: &str, raw: &str) {
+        if raw.trim().is_empty() {
+            return;
+        }
+        match parse_hotkey(raw) {
+            Ok(Some(hk)) => {
+                let ok = unsafe { RegisterHotKey(self.tray_hwnd, id, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 };
+                if !ok {
+                    let msg = format!("{label}={raw}: CONFLICT/FAIL");
+                    crate::config::append_log(&format!("[HOTKEY] {msg}"));
+                    self.hotkey_failures.push(msg);
+                } else {
+                    crate::config::append_log(&format!("[HOTKEY] {label}={raw}: OK"));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!("{label}={raw}: ERR ({e})");
+                crate::config::append_log(&format!("[HOTKEY] {msg}"));
+                self.hotkey_failures.push(msg);
+            }
+        }
+    }
+
+    fn register_hotkeys(&mut self) {
+        self.hotkey_failures.clear();
+        let globals = [
+            (HK_CYCLE_DEVICES, "cycle_devices".to_string(), self.cfg.cycle_devices_hotkey.clone()),
+            (HK_OPEN_MIXER, "open_mixer".to_string(), self.cfg.open_mixer_hotkey.clone()),
+            (HK_VOL_UP, "volume_up".to_string(), self.cfg.volume_up_hotkey.clone()),
+            (HK_VOL_DOWN, "volume_down".to_string(), self.cfg.volume_down_hotkey.clone()),
+            (HK_MUTE, "device_mute".to_string(), self.cfg.device_mute_hotkey.clone()),
+            (HK_FG_UP, "fg_volume_up".to_string(), self.cfg.fg_volume_up_hotkey.clone()),
+            (HK_FG_DOWN, "fg_volume_down".to_string(), self.cfg.fg_volume_down_hotkey.clone()),
+            (HK_FG_MUTE, "fg_volume_mute".to_string(), self.cfg.fg_volume_mute_hotkey.clone()),
+        ];
+        for (id, label, raw) in globals {
+            self.register_one_hk(id, &label, &raw);
+        }
+        let app_hks = self.cfg.app_hotkeys.clone();
+        for (i, h) in app_hks.iter().enumerate() {
+            let base = HK_APP_BASE + (i as i32) * 3;
+            self.register_one_hk(base, &format!("app[{}].up", h.label), &h.primary_hotkey);
+            self.register_one_hk(base + 1, &format!("app[{}].down", h.label), &h.secondary_hotkey);
+            self.register_one_hk(base + 2, &format!("app[{}].mute", h.label), &h.mute_hotkey);
+        }
+        let dev_hks = self.cfg.device_hotkeys.clone();
+        for (i, h) in dev_hks.iter().enumerate() {
+            let base = HK_DEV_BASE + (i as i32) * 2;
+            self.register_one_hk(base, &format!("dev[{}].activate", h.label), &h.primary_hotkey);
+            self.register_one_hk(base + 1, &format!("dev[{}].mute", h.label), &h.secondary_hotkey);
+        }
+    }
+
+    fn dpi_scale(&self, hwnd: *mut c_void) -> f32 {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 }
+    }
+
+    fn show_osd(&mut self, text: &str) {
+        self.show_osd_from(text, true);
+    }
+
+    fn show_osd_from(&mut self, text: &str, is_self: bool) {
+        if is_self {
+            self.last_self_osd_tick = unsafe { GetTickCount64() };
+        }
+        if !self.cfg.osd_enabled {
+            return;
+        }
+        self.osd_text = text.to_string();
+        let s = self.dpi_scale(self.osd_hwnd);
+        let sc = |v: i32| ((v as f32) * s).round() as i32;
+        let w = sc(300);
+        let h = sc(46);
+        let wa = monitor_work_area(self.cfg.selected_screen_index);
+        let (x, y) = compute_osd_rect(
+            wa,
+            w,
+            h,
+            self.cfg.osd_position,
+            sc(self.cfg.osd_vertical_indent),
+            sc(self.cfg.osd_horizontal_indent),
+        );
+        let ms = (self.cfg.osd_display_sec.clamp(1, 15)) * 1000;
+        unsafe {
+            apply_dwm_frame(self.osd_hwnd, self.dark_popup);
+            SetWindowPos(self.osd_hwnd, HWND_TOPMOST as *mut c_void, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.osd_hwnd, ptr::null(), 0);
+            KillTimer(self.osd_hwnd, TIMER_OSD_HIDE);
+            SetTimer(self.osd_hwnd, TIMER_OSD_HIDE, ms, ptr::null_mut());
+        }
+    }
+
+    fn popup_layout_dims(&self) -> (i32, i32) {
+        let s = self.dpi_scale(self.popup_hwnd);
+        let w = ((self.cfg.window_width.clamp(340, 560) as f32) * s).round() as i32;
+        let dev_rows = ((self.devices.len() + 1) / 2).clamp(1, 5) as i32;
+        let sess_rows = self.sessions.len().clamp(1, 6) as i32;
+        let logical_h = 48 + dev_rows * 40 + 72 + sess_rows * 54 + 22;
+        let wa = monitor_work_area(self.cfg.selected_screen_index);
+        let max_h = (wa.bottom - wa.top - 48).max(320);
+        (w, ((logical_h as f32) * s).round().min(max_h as f32) as i32)
+    }
+
+    fn hide_popup(&mut self) {
+        unsafe {
+            ReleaseCapture();
+            ShowWindow(self.popup_hwnd, SW_HIDE);
+        }
+        self.drag = None;
+        self.drag_cache = DragCache::empty();
+    }
+
+    fn apply_config(&mut self, new_cfg: AppConfig) {
+        self.unregister_hotkeys();
+        self.cfg = new_cfg;
+        self.dark_popup = effective_is_dark(self.cfg.theme_mode);
+        self.clear_dev_icon_cache();
+        self.register_hotkeys();
+        self.refresh_audio(false);
+        unsafe {
+            apply_dwm_frame(self.popup_hwnd, self.dark_popup);
+            apply_dwm_frame(self.osd_hwnd, self.dark_popup);
+            InvalidateRect(self.popup_hwnd, ptr::null(), 0);
+        }
+    }
+
+    fn handle_menu_cmd(&mut self, cmd: usize, dev_ids: &[String]) {
+        if cmd >= CMD_DEV_BASE {
+            if let Some(dev_id) = dev_ids.get(cmd - CMD_DEV_BASE).cloned() {
+                self.selected_dev_id = Some(dev_id.clone());
+                if self.cfg.auto_switch_on_device_select {
+                    self.last_self_osd_tick = unsafe { GetTickCount64() };
+                    if let Err(e) = audio::set_default_device(&dev_id) {
+                        crate::config::append_log(&format!("[ERROR] set_default_device {dev_id}: 0x{e:08X}"));
+                    }
+                    let dname = self
+                        .devices
+                        .iter()
+                        .find(|d| d.id == dev_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| dev_id.clone());
+                    self.show_osd(&dname);
+                }
+                self.refresh_audio(false);
+            }
+            return;
+        }
+        match cmd {
+            CMD_CYCLE_DEV => match audio::cycle_device(&self.cfg.cycle_devices) {
+                Ok(d) => {
+                    self.selected_dev_id = Some(d.id);
+                    self.refresh_audio(false);
+                    self.show_osd(&d.name);
+                }
+                Err(e) => crate::config::append_log(&format!("[ERROR] cycle_device: {e}")),
+            },
+            CMD_MUTE => {
+                let dev_ref = self.selected_dev_id.as_deref();
+                if let Ok(m) = audio::toggle_master_mute(dev_ref) {
+                    self.master_muted = m;
+                    self.update_tray_icon(false);
+                    let txt = if self.cfg.language == AppLang::En {
+                        if m { "Muted" } else { "Unmuted" }
+                    } else if m {
+                        "Без звука"
+                    } else {
+                        "Звук вкл"
+                    };
+                    self.show_osd(txt);
+                }
+            }
+            CMD_EDIT_INI => {
+                let p = ini_path_next_to_exe();
+                unsafe {
+                    ShellExecuteW(
+                        ptr::null_mut(),
+                        wide("open").as_ptr(),
+                        wide("notepad.exe").as_ptr(),
+                        wide(&format!("\"{}\"", p.display())).as_ptr(),
+                        ptr::null(),
+                        SW_SHOW,
+                    );
+                }
+            }
+            CMD_RELOAD_INI => {
+                let loaded = load_config(&ini_path_next_to_exe());
+                self.apply_config(loaded);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_hotkey(&mut self, id: i32) {
+        let step = self.cfg.volume_step as i32;
+        if id == HK_CYCLE_DEVICES {
+            match audio::cycle_device(&self.cfg.cycle_devices) {
+                Ok(d) => {
+                    self.selected_dev_id = Some(d.id);
+                    self.refresh_audio(false);
+                    self.show_osd(&d.name);
+                }
+                Err(e) => crate::config::append_log(&format!("[ERROR] cycle hotkey: {e}")),
+            }
+            return;
+        }
+        match id {
+            HK_VOL_UP => {
+                if let Ok((v, _)) = audio::step_master_volume(None, step, &self.cfg) {
+                    self.master_vol = v;
+                    self.update_tray_icon(false);
+                    let lbl = if self.cfg.language == AppLang::En { "Volume" } else { "Громкость" };
+                    self.show_osd(&format!("{lbl}: {v}%"));
+                }
+            }
+            HK_VOL_DOWN => {
+                if let Ok((v, _)) = audio::step_master_volume(None, -step, &self.cfg) {
+                    self.master_vol = v;
+                    self.update_tray_icon(false);
+                    let lbl = if self.cfg.language == AppLang::En { "Volume" } else { "Громкость" };
+                    self.show_osd(&format!("{lbl}: {v}%"));
+                }
+            }
+            HK_MUTE => {
+                if let Ok(m) = audio::toggle_master_mute(None) {
+                    self.master_muted = m;
+                    self.update_tray_icon(false);
+                    let txt = if self.cfg.language == AppLang::En {
+                        if m { "Muted" } else { "Unmuted" }
+                    } else if m {
+                        "Без звука"
+                    } else {
+                        "Звук вкл"
+                    };
+                    self.show_osd(txt);
+                }
+            }
+            HK_FG_UP => match audio::step_foreground_volume(step, &self.cfg) {
+                Ok(Some((name, v))) => self.show_osd(&format!("{name}: {v}%")),
+                Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
+                    if let Ok(Some((name, v))) = audio::step_session_volume(None, &self.cfg.music_app_name, step, &self.cfg) {
+                        self.show_osd(&format!("{name}: {v}%"));
+                    }
+                }
+                _ => {}
+            },
+            HK_FG_DOWN => match audio::step_foreground_volume(-step, &self.cfg) {
+                Ok(Some((name, v))) => self.show_osd(&format!("{name}: {v}%")),
+                Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
+                    if let Ok(Some((name, v))) = audio::step_session_volume(None, &self.cfg.music_app_name, -step, &self.cfg) {
+                        self.show_osd(&format!("{name}: {v}%"));
+                    }
+                }
+                _ => {}
+            },
+            HK_FG_MUTE => match audio::toggle_foreground_mute(&self.cfg) {
+                Ok(Some((name, m))) => {
+                    let txt = if self.cfg.language == AppLang::En {
+                        if m { "Muted" } else { "Unmuted" }
+                    } else if m {
+                        "Без звука"
+                    } else {
+                        "Звук вкл"
+                    };
+                    self.show_osd(&format!("{name}: {txt}"));
+                }
+                Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
+                    if let Ok(m) = audio::toggle_session_mute(None, &self.cfg.music_app_name) {
+                        let txt = if self.cfg.language == AppLang::En {
+                            if m { "Muted" } else { "Unmuted" }
+                        } else if m {
+                            "Без звука"
+                        } else {
+                            "Звук вкл"
+                        };
+                        self.show_osd(&format!("{}: {txt}", self.cfg.music_app_name));
+                    }
+                }
+                _ => {}
+            },
+            _ if id >= HK_APP_BASE && id < HK_DEV_BASE => {
+                let idx = ((id - HK_APP_BASE) / 3) as usize;
+                let off = (id - HK_APP_BASE) % 3;
+                if let Some(h) = self.cfg.app_hotkeys.get(idx).cloned() {
+                    match off {
+                        0 => {
+                            if let Ok(Some((n, v))) = audio::step_session_volume(None, &h.target_key, step, &self.cfg) {
+                                self.show_osd(&format!("{n}: {v}%"));
+                            }
+                        }
+                        1 => {
+                            if let Ok(Some((n, v))) = audio::step_session_volume(None, &h.target_key, -step, &self.cfg) {
+                                self.show_osd(&format!("{n}: {v}%"));
+                            }
+                        }
+                        _ => {
+                            if let Ok(m) = audio::toggle_session_mute(None, &h.target_key) {
+                                let txt = if self.cfg.language == AppLang::En {
+                                    if m { "Muted" } else { "Unmuted" }
+                                } else if m {
+                                    "Без звука"
+                                } else {
+                                    "Звук вкл"
+                                };
+                                self.show_osd(&format!("{}: {txt}", h.label));
+                            }
+                        }
+                    }
+                }
+            }
+            _ if id >= HK_DEV_BASE => {
+                let idx = ((id - HK_DEV_BASE) / 2) as usize;
+                let off = (id - HK_DEV_BASE) % 2;
+                if let Some(h) = self.cfg.device_hotkeys.get(idx).cloned() {
+                    if off == 0 {
+                        match audio::set_default_device(&h.target_key) {
+                            Ok(()) => {
+                                self.selected_dev_id = Some(h.target_key);
+                                self.refresh_audio(false);
+                                self.show_osd(&h.label);
+                            }
+                            Err(e) => crate::config::append_log(&format!("[ERROR] dev hotkey set_default_device {}: 0x{e:08X}", h.label)),
+                        }
+                    } else if let Ok(m) = audio::toggle_master_mute(Some(&h.target_key)) {
+                        let txt = if self.cfg.language == AppLang::En {
+                            if m { "Muted" } else { "Unmuted" }
+                        } else if m {
+                            "Без звука"
+                        } else {
+                            "Звук вкл"
+                        };
+                        self.show_osd(&format!("{}: {txt}", h.label));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_popup(&mut self) {
+        let mut ps: PaintStruct = unsafe { std::mem::zeroed() };
+        let screen_dc = unsafe { BeginPaint(self.popup_hwnd, &mut ps) };
+        let mut cr = Rect::default();
+        unsafe { GetClientRect(self.popup_hwnd, &mut cr) };
+        let w = (cr.right - cr.left).max(1);
+        let h = (cr.bottom - cr.top).max(1);
+        let s = self.dpi_scale(self.popup_hwnd);
+        let pal = Palette::for_mode(self.dark_popup);
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bm = CreateCompatibleBitmap(screen_dc, w, h);
+            let old_bm = SelectObject(mem_dc, bm);
+
+            let cfg_snap = self.cfg.clone();
+            let dev_snap = self.devices.clone();
+            let sel_snap = self.selected_dev_id.clone();
+            let sess_snap = self.sessions.clone();
+            let hk_fail_snap = self.hotkey_failures.clone();
+            let mv = self.master_vol;
+            let mm = self.master_muted;
+            let sy = self.scroll_y;
+            let hi = self.hover_idx;
+            let pi = self.pressed_idx;
+            let mut icon_fn = |p: &str| self.load_app_icon(p);
+            let (hits, max_scroll, clip_rc) = render_popup_surface(
+                mem_dc,
+                w,
+                h,
+                s,
+                &cfg_snap,
+                &pal,
+                &dev_snap,
+                sel_snap.as_deref(),
+                mv,
+                mm,
+                &sess_snap,
+                sy,
+                hi,
+                pi,
+                &hk_fail_snap,
+                &mut icon_fn,
+            );
+            self.hits = hits;
+            self.max_scroll = max_scroll;
+            self.sessions_clip_rc = clip_rc;
+
+            BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bm);
+            DeleteObject(bm);
+            DeleteDC(mem_dc);
+            EndPaint(self.popup_hwnd, &ps);
+        }
+    }
+
+    fn draw_osd(&self) {
+        let mut ps: PaintStruct = unsafe { std::mem::zeroed() };
+        let hdc = unsafe { BeginPaint(self.osd_hwnd, &mut ps) };
+        let mut cr = Rect::default();
+        unsafe { GetClientRect(self.osd_hwnd, &mut cr) };
+        let w = (cr.right - cr.left).max(1);
+        let h = (cr.bottom - cr.top).max(1);
+        let s = self.dpi_scale(self.osd_hwnd);
+        let sc = |v: i32| ((v as f32) * s).round() as i32;
+        let pal = Palette::for_mode(self.dark_popup);
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT_BK);
+            let gp = GpCanvas::from_hdc(hdc);
+            if let Some(ref g) = gp {
+                g.fill_rect(0.0, 0.0, w as f32, h as f32, pal.bg.argb(255));
+                g.stroke_round_rect(0.5, 0.5, (w - 1) as f32, (h - 1) as f32, sc(8) as f32, 1.2, pal.accent.argb(255));
+            }
+            drop(gp);
+            let font = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let old = SelectObject(hdc, font);
+            draw_text_line(
+                hdc,
+                &self.osd_text,
+                Rect { left: sc(14), top: 0, right: w - sc(14), bottom: h },
+                pal.text.colorref(),
+                DT_CENTER | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(font);
+            EndPaint(self.osd_hwnd, &ps);
+        }
+    }
+
+    fn apply_drag_at(&mut self, x: i32, y: i32) {
+        let Some((target, trc)) = self.drag.clone() else {
+            return;
+        };
+        if let DragTarget::WindowMove(ox, oy) = target {
+            let mut pt = Point::default();
+            unsafe { GetCursorPos(&mut pt) };
+            let nx = pt.x - ox;
+            let ny = pt.y - oy;
+            let (w, h) = self.popup_layout_dims();
+            let z = if self.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe { SetWindowPos(self.popup_hwnd, z as *mut c_void, nx, ny, w, h, SWP_NOACTIVATE) };
+            self.cfg.window_left = Some(nx);
+            self.cfg.window_top = Some(ny);
+            let _ = y;
+            return;
+        }
+        let w = (trc.right - trc.left).max(1) as f32;
+        let pct = (((x - trc.left) as f32) / w).clamp(0.0, 1.0);
+        let raw_vol = (pct * 100.0).round() as u32;
+        let vol = crate::config::clamp_volume_with_limit(raw_vol, &self.cfg);
+        match target {
+            DragTarget::Master => {
+                // Uses cached COM IAudioEndpointVolume (zero CoCreateInstance on WM_MOUSEMOVE)
+                self.last_self_osd_tick = unsafe { GetTickCount64() };
+                if self.drag_cache.set_master_vol(vol).is_err() {
+                    let _ = audio::set_master_volume(self.selected_dev_id.as_deref(), vol, &self.cfg);
+                }
+                self.master_vol = vol;
+                self.update_tray_icon(false);
+            }
+            DragTarget::Session(key) => {
+                // Uses cached COM ISimpleAudioVolume (zero CoCreateInstance / OpenProcess on WM_MOUSEMOVE)
+                if self.drag_cache.set_session_vol(&key, vol, &self.cfg).is_err() {
+                    let _ = audio::set_session_volume(self.selected_dev_id.as_deref(), &key, vol, &self.cfg);
+                }
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.key == key) {
+                    s.volume = vol;
+                }
+                if self.cfg.sync_app_volume {
+                    for s in &mut self.sessions {
+                        s.volume = vol;
+                    }
+                }
+            }
+            DragTarget::WindowMove(_, _) => {}
+        }
+        unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
+    }
+}
+
+fn on_settings_saved(cfg: AppConfig) {
+    if let Err(e) = save_config(&ini_path_next_to_exe(), &cfg) {
+        crate::config::append_log(&format!("[ERROR] save_config failed: {e}"));
+    }
+    unsafe {
+        if !STATE.is_null() {
+            (*STATE).apply_config(cfg);
+        }
+    }
+}
+
+fn on_settings_closed() {}
+
+unsafe fn show_menu_from_state() {
+    let built = {
+        if STATE.is_null() {
+            return;
+        }
+        let st = &mut *STATE;
+        st.refresh_audio(false);
+        let is_en = st.cfg.language == AppLang::En;
+        let t = |ru: &'static str, en: &'static str| if is_en { en } else { ru };
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(menu, MF_STRING, CMD_OPEN_MIXER, wide(t("Открыть микшер", "Open mixer")).as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_CYCLE_DEV, wide(t("Переключить устройство", "Cycle audio device")).as_ptr());
+        let mf = MF_STRING | if st.master_muted { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, mf, CMD_MUTE, wide(t("Выключить звук", "Mute")).as_ptr());
+        if !st.hotkey_failures.is_empty() {
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                wide(&format!("{} ({})", t("Конфликт хоткеев", "Hotkey conflicts"), st.hotkey_failures.len())).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let mut dev_ids: Vec<String> = Vec::with_capacity(st.devices.len());
+        for (i, d) in st.devices.iter().enumerate() {
+            let flags = MF_STRING | if d.is_default { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, CMD_DEV_BASE + i, wide(&d.name).as_ptr());
+            dev_ids.push(d.id.clone());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_SETTINGS, wide(t("Настройки...", "Settings...")).as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_EDIT_INI, wide(t("Редактировать INI", "Edit INI")).as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_RELOAD_INI, wide(t("Перезагрузить INI", "Reload INI")).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_EXIT, wide(t("Выход", "Exit")).as_ptr());
+        (menu, st.tray_hwnd, dev_ids)
+    };
+    let (menu, tray_hwnd, dev_ids) = built;
+    let mut pt = Point::default();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(tray_hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        tray_hwnd,
+        ptr::null(),
+    ) as usize;
+    PostMessageW(tray_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if cmd == 0 || STATE.is_null() {
+        return;
+    }
+    if cmd == CMD_SETTINGS {
+        let cfg_clone = {
+            let st = &mut *STATE;
+            st.hide_popup();
+            st.cfg.clone()
+        };
+        settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+        return;
+    }
+    if cmd == CMD_OPEN_MIXER {
+        toggle_popup_from_state();
+        return;
+    }
+    if cmd == CMD_EXIT {
+        settings_ui::close_settings_if_open();
+        PostMessageW(tray_hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    let st = &mut *STATE;
+    st.handle_menu_cmd(cmd, &dev_ids);
+}
+
+unsafe fn toggle_popup_from_state() {
+    let cfg_opt = {
+        if STATE.is_null() {
+            return;
+        }
+        let st = &mut *STATE;
+        if !st.cfg.popup_enabled {
+            None
+        } else {
+            Some(st.popup_hwnd)
+        }
+    };
+    let Some(_) = cfg_opt else {
+        show_menu_from_state();
+        return;
+    };
+    let (hwnd, vis, too_soon) = {
+        let st = &*STATE;
+        (
+            st.popup_hwnd,
+            IsWindowVisible(st.popup_hwnd) != 0,
+            GetTickCount64().saturating_sub(st.last_deactivate_tick) < 220,
+        )
+    };
+    if vis {
+        {
+            let st = &mut *STATE;
+            st.drag = None;
+            st.drag_cache = DragCache::empty();
+        }
+        ReleaseCapture();
+        ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+    if too_soon {
+        return;
+    }
+    let (x, y, w, h, z, dark_popup) = {
+        let st = &mut *STATE;
+        st.refresh_audio(true);
+        let (w, h) = st.popup_layout_dims();
+        let wa = monitor_work_area(st.cfg.selected_screen_index);
+        let (x, y) = if st.cfg.remember_last_position {
+            match (st.cfg.window_left, st.cfg.window_top) {
+                (Some(lx), Some(ly)) => (lx.clamp(wa.left, (wa.right - w).max(wa.left)), ly.clamp(wa.top, (wa.bottom - h).max(wa.top))),
+                _ => (wa.right - w - 12, wa.bottom - h - 12),
+            }
+        } else {
+            (wa.right - w - 12, wa.bottom - h - 12)
+        };
+        st.scroll_y = 0;
+        let z = if st.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        (x, y, w, h, z, st.dark_popup)
+    };
+    apply_dwm_frame(hwnd, dark_popup);
+    SetWindowPos(hwnd, z as *mut c_void, x, y, w, h, SWP_SHOWWINDOW);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if STATE.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let tb_msg = (*STATE).taskbar_created_msg;
+    if msg == tb_msg && tb_msg != 0 {
+        let st = &mut *STATE;
+        st.update_tray_icon(true);
+        return 0;
+    }
+    match msg {
+        WM_SETTINGCHANGE => {
+            let st = &mut *STATE;
+            let new_lt = is_light_taskbar();
+            let new_dark = effective_is_dark(st.cfg.theme_mode);
+            if new_lt != st.light_taskbar {
+                st.light_taskbar = new_lt;
+                st.last_icon_key = (0, false, !new_lt);
+                st.last_tray_tip.clear();
+                destroy_volume_icons(&mut st.icons);
+                st.icons = build_volume_icons(new_lt);
+                st.clear_dev_icon_cache();
+                st.update_tray_icon(false);
+            }
+            if new_dark != st.dark_popup {
+                st.dark_popup = new_dark;
+                apply_dwm_frame(st.popup_hwnd, new_dark);
+                apply_dwm_frame(st.osd_hwnd, new_dark);
+                InvalidateRect(st.popup_hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_TRAY => {
+            let ev = (l as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                toggle_popup_from_state();
+            } else if ev == WM_MBUTTONUP {
+                let st = &mut *STATE;
+                let dev_ref = st.selected_dev_id.as_deref();
+                if let Ok(m) = audio::toggle_master_mute(dev_ref) {
+                    st.master_muted = m;
+                    st.update_tray_icon(false);
+                    let txt = if st.cfg.language == AppLang::En {
+                        if m { "Muted" } else { "Unmuted" }
+                    } else if m {
+                        "Без звука"
+                    } else {
+                        "Звук вкл"
+                    };
+                    st.show_osd(txt);
+                    if IsWindowVisible(st.popup_hwnd) != 0 {
+                        InvalidateRect(st.popup_hwnd, ptr::null(), 0);
+                    }
+                }
+            } else if ev == WM_RBUTTONUP {
+                show_menu_from_state();
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = w & 0xFFFF;
+            if cmd == CMD_SETTINGS {
+                let cfg_clone = {
+                    let st = &mut *STATE;
+                    st.hide_popup();
+                    st.cfg.clone()
+                };
+                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+            } else if cmd == CMD_OPEN_MIXER {
+                toggle_popup_from_state();
+            } else if cmd == CMD_EXIT {
+                settings_ui::close_settings_if_open();
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                let st = &mut *STATE;
+                let dev_ids: Vec<String> = st.devices.iter().map(|d| d.id.clone()).collect();
+                st.handle_menu_cmd(cmd, &dev_ids);
+            }
+            0
+        }
+        WM_HOTKEY => {
+            let id = w as i32;
+            if id == HK_OPEN_MIXER {
+                toggle_popup_from_state();
+            } else {
+                let st = &mut *STATE;
+                st.handle_hotkey(id);
+            }
+            0
+        }
+        WM_TIMER => {
+            if w == TIMER_SMOKE_EXIT {
+                KillTimer(hwnd, TIMER_SMOKE_EXIT);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else if w == TIMER_TRAY_SYNC {
+                // Refresh device list so tooltip stays accurate on external Windows device switch.
+                if let Ok(devs) = audio::list_playback_devices() {
+                    let st = &mut *STATE;
+                    let def_opt = devs.iter().find(|d| d.is_default).cloned();
+                    st.devices = devs;
+                    if let Some(def) = def_opt {
+                        let vol_changed = match st.last_synced_vol_state.as_ref() {
+                            Some((prev_id, prev_v, prev_m)) => {
+                                prev_id != &def.id || *prev_v != def.volume || *prev_m != def.muted
+                            }
+                            None => false,
+                        };
+                        let prev_exists = st.last_synced_vol_state.is_some();
+                        st.last_synced_vol_state = Some((def.id.clone(), def.volume, def.muted));
+                        if IsWindowVisible(st.popup_hwnd) == 0 {
+                            st.master_vol = def.volume;
+                            st.master_muted = def.muted;
+                            st.update_tray_icon(false);
+                        }
+                        if st.cfg.osd_react_all
+                            && prev_exists
+                            && vol_changed
+                            && GetTickCount64().saturating_sub(st.last_self_osd_tick) >= 1800
+                        {
+                            let txt = if def.muted {
+                                if st.cfg.language == AppLang::En {
+                                    format!("{}: Muted", def.name)
+                                } else {
+                                    format!("{}: Без звука", def.name)
+                                }
+                            } else {
+                                format!("{}: {}%", def.name, def.volume)
+                            };
+                            st.show_osd_from(&txt, false);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            KillTimer(hwnd, TIMER_TRAY_SYNC);
+            settings_ui::close_settings_if_open();
+            let (popup_hwnd, osd_hwnd) = {
+                let st = &mut *STATE;
+                st.unregister_hotkeys();
+                (st.popup_hwnd, st.osd_hwnd)
+            };
+            let nid = NotifyIconDataW {
+                cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+                h_wnd: hwnd,
+                u_id: 1,
+                u_flags: 0,
+                u_callback_message: 0,
+                h_icon: ptr::null_mut(),
+                sz_tip: [0; 128],
+            };
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !popup_hwnd.is_null() {
+                DestroyWindow(popup_hwnd);
+            }
+            if !osd_hwnd.is_null() {
+                DestroyWindow(osd_hwnd);
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    if STATE.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let st = &mut *STATE;
+            st.draw_popup();
+            0
+        }
+        WM_ACTIVATE => {
+            if (w & 0xFFFF) == 0 && IsWindowVisible(hwnd) != 0 {
+                {
+                    let st = &mut *STATE;
+                    st.last_deactivate_tick = GetTickCount64();
+                    st.drag = None;
+                    st.drag_cache = DragCache::empty();
+                    st.hover_idx = None;
+                    st.pressed_idx = None;
+                    st.tracking_mouse = false;
+                }
+                ReleaseCapture();
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let st = &mut *STATE;
+            if let Some((DragTarget::WindowMove(_, _), _)) = st.drag {
+                if st.cfg.remember_last_position {
+                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                        crate::config::append_log(&format!("[ERROR] save_config on capture changed: {e}"));
+                    }
+                }
+            }
+            st.drag = None;
+            st.pressed_idx = None;
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_SETCURSOR => {
+            if (l as u32 & 0xFFFF) == HTCLIENT {
+                let st = &*STATE;
+                let mut pt = Point::default();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let cid = if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                    match hit.kind {
+                        HitKind::HeaderDrag => IDC_SIZEALL,
+                        HitKind::HeaderSettings
+                        | HitKind::DevicePill(_)
+                        | HitKind::MasterMute
+                        | HitKind::MasterSlider
+                        | HitKind::SessionMute(_)
+                        | HitKind::SessionSlider(_) => IDC_HAND,
+                    }
+                } else {
+                    IDC_ARROW
+                };
+                let hc = LoadCursorW(ptr::null_mut(), cid);
+                if !hc.is_null() {
+                    SetCursor(hc);
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_KEYDOWN => {
+            if w == VK_ESCAPE {
+                {
+                    let st = &mut *STATE;
+                    st.drag = None;
+                    st.drag_cache = DragCache::empty();
+                }
+                ReleaseCapture();
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (l as u32 & 0xFFFF) as i16 as i32;
+            let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+            let mut open_settings_cfg: Option<AppConfig> = None;
+            let mut need_capture = false;
+            {
+                let st = &mut *STATE;
+                let mut hit_idx = None;
+                for (i, hit) in st.hits.iter().enumerate() {
+                    if in_rect(hit.rc, x, y) {
+                        hit_idx = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = hit_idx {
+                    st.pressed_idx = Some(i);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    match st.hits[i].kind.clone() {
+                        HitKind::HeaderSettings => {
+                            st.drag = None;
+                            st.drag_cache = DragCache::empty();
+                            open_settings_cfg = Some(st.cfg.clone());
+                        }
+                        HitKind::HeaderDrag => {
+                            let mut wr = Rect::default();
+                            GetWindowRect(hwnd, &mut wr);
+                            let mut pt = Point::default();
+                            GetCursorPos(&mut pt);
+                            st.drag = Some((DragTarget::WindowMove(pt.x - wr.left, pt.y - wr.top), wr));
+                            need_capture = true;
+                        }
+                        HitKind::DevicePill(id) => {
+                            st.selected_dev_id = Some(id.clone());
+                            if st.cfg.auto_switch_on_device_select {
+                                st.last_self_osd_tick = GetTickCount64();
+                                if let Err(e) = audio::set_default_device(&id) {
+                                    crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
+                                }
+                            }
+                            st.refresh_audio(true);
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                        HitKind::MasterMute => {
+                            st.last_self_osd_tick = GetTickCount64();
+                            if let Ok(m) = audio::toggle_master_mute(st.selected_dev_id.as_deref()) {
+                                st.master_muted = m;
+                                st.update_tray_icon(false);
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        }
+                        HitKind::MasterSlider => {
+                            let trc = st.hits[i].rc;
+                            st.drag = Some((DragTarget::Master, trc));
+                            need_capture = true;
+                            st.apply_drag_at(x, y);
+                        }
+                        HitKind::SessionMute(key) => {
+                            if let Ok(m) = audio::toggle_session_mute(st.selected_dev_id.as_deref(), &key) {
+                                if let Some(s) = st.sessions.iter_mut().find(|s| s.key == key) {
+                                    s.muted = m;
+                                }
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        }
+                        HitKind::SessionSlider(key) => {
+                            let trc = st.hits[i].rc;
+                            st.drag = Some((DragTarget::Session(key), trc));
+                            need_capture = true;
+                            st.apply_drag_at(x, y);
+                        }
+                    }
+                }
+            }
+            if let Some(cfg_clone) = open_settings_cfg {
+                ReleaseCapture();
+                ShowWindow(hwnd, SW_HIDE);
+                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+            } else if need_capture {
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let st = &mut *STATE;
+            if !st.tracking_mouse {
+                let mut tme = TrackMouseEvent {
+                    cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                if TrackMouseEvent(&mut tme) != 0 {
+                    st.tracking_mouse = true;
+                }
+            }
+            let x = (l as u32 & 0xFFFF) as i16 as i32;
+            let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+            if st.drag.is_some() {
+                st.apply_drag_at(x, y);
+            } else {
+                let nh = st.hits.iter().position(|hit| in_rect(hit.rc, x, y));
+                if nh != st.hover_idx {
+                    st.hover_idx = nh;
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let st = &mut *STATE;
+            st.tracking_mouse = false;
+            let mut changed = false;
+            if st.hover_idx.is_some() {
+                st.hover_idx = None;
+                changed = true;
+            }
+            if st.drag.is_none() && st.pressed_idx.is_some() {
+                st.pressed_idx = None;
+                changed = true;
+            }
+            if changed {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let need_release = {
+                let st = &mut *STATE;
+                if let Some((DragTarget::WindowMove(_, _), _)) = st.drag {
+                    if st.cfg.remember_last_position {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config on drag end: {e}"));
+                        }
+                    }
+                }
+                let had = st.drag.is_some();
+                let had_prs = st.pressed_idx.is_some();
+                st.drag = None;
+                st.pressed_idx = None;
+                if had_prs {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                had
+            };
+            if need_release {
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let st = &mut *STATE;
+            let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+            let step = st.cfg.volume_step as i32 * if delta > 0 { 1 } else { -1 };
+            let mut pt = Point {
+                x: (l as u32 & 0xFFFF) as i16 as i32,
+                y: ((l as u32 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let mut handled = false;
+            for hit in &st.hits {
+                if in_rect(hit.rc, pt.x, pt.y) {
+                    match &hit.kind {
+                        HitKind::MasterSlider => {
+                            st.last_self_osd_tick = GetTickCount64();
+                            let next = crate::config::clamp_volume_with_limit(
+                                (st.master_vol as i32 + step).clamp(0, 100) as u32,
+                                &st.cfg,
+                            );
+                            if st.drag_cache.set_master_vol(next).is_err() {
+                                let _ = audio::set_master_volume(st.selected_dev_id.as_deref(), next, &st.cfg);
+                            }
+                            st.master_vol = next;
+                            st.update_tray_icon(false);
+                            handled = true;
+                            break;
+                        }
+                        HitKind::SessionSlider(key) => {
+                            let key = key.clone();
+                            let next_opt = st.sessions.iter().find(|s| s.key == key).map(|s| {
+                                crate::config::clamp_volume_with_limit(
+                                    (s.volume as i32 + step).clamp(0, 100) as u32,
+                                    &st.cfg,
+                                )
+                            });
+                            if let Some(next) = next_opt {
+                                if st.drag_cache.set_session_vol(&key, next, &st.cfg).is_err() {
+                                    let _ = audio::set_session_volume(st.selected_dev_id.as_deref(), &key, next, &st.cfg);
+                                }
+                                if st.cfg.sync_app_volume {
+                                    for s in &mut st.sessions {
+                                        s.volume = next;
+                                    }
+                                } else if let Some(s) = st.sessions.iter_mut().find(|s| s.key == key) {
+                                    s.volume = next;
+                                }
+                            }
+                            handled = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !handled && st.max_scroll > 0 {
+                let s = st.dpi_scale(hwnd);
+                let scroll_step = (44.0 * s).round() as i32;
+                let dir = if delta > 0 { -scroll_step } else { scroll_step };
+                st.scroll_y = (st.scroll_y + dir).clamp(0, st.max_scroll);
+            }
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+unsafe extern "system" fn osd_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    if STATE.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let st = &mut *STATE;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            st.draw_osd();
+            0
+        }
+        WM_TIMER => {
+            if w == TIMER_OSD_HIDE {
+                KillTimer(hwnd, TIMER_OSD_HIDE);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>) -> i32 {
+    set_dpi_aware();
+    if let Err(e) = audio::init_com() {
+        crate::config::append_log(&format!("[ERROR] COM init failed 0x{e:08X}"));
+        return 1;
+    }
+    SMOKE_MODE.store(smoke_ms.is_some(), Ordering::SeqCst);
+
+    unsafe {
+        let h_inst = GetModuleHandleW(ptr::null());
+        let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+
+        let tray_cls = wide("VolumeyRSTrayClass");
+        let wc_tray = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(tray_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: ptr::null_mut(),
+            h_cursor: cursor,
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: tray_cls.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc_tray);
+
+        let pop_cls = wide("VolumeyRSPopupClass");
+        let wc_pop = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(popup_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: ptr::null_mut(),
+            h_cursor: cursor,
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: pop_cls.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc_pop);
+
+        let osd_cls = wide("VolumeyRSOsdClass");
+        let wc_osd = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(osd_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: ptr::null_mut(),
+            h_cursor: cursor,
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: osd_cls.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc_osd);
+
+        let tray_hwnd = CreateWindowExW(0, tray_cls.as_ptr(), wide("volumey-rs").as_ptr(), 0, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), h_inst, ptr::null_mut());
+        let popup_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, pop_cls.as_ptr(), wide("Volume Mixer").as_ptr(), WS_POPUP, 0, 0, cfg.window_width, 320, ptr::null_mut(), ptr::null_mut(), h_inst, ptr::null_mut());
+        let osd_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, osd_cls.as_ptr(), wide("OSD").as_ptr(), WS_POPUP, 0, 0, 300, 46, ptr::null_mut(), ptr::null_mut(), h_inst, ptr::null_mut());
+
+        let dark_popup = effective_is_dark(cfg.theme_mode);
+        apply_dwm_frame(popup_hwnd, dark_popup);
+        apply_dwm_frame(osd_hwnd, dark_popup);
+
+        let light_tb = is_light_taskbar();
+        let icons = build_volume_icons(light_tb);
+        let valid_cnt = icons.iter().filter(|h| !h.is_null()).count();
+        crate::config::append_log(&format!("[ICON] light_taskbar={light_tb} dark_popup={dark_popup} valid={valid_cnt}/6"));
+        let tb_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+
+        let boxed = Box::new(AppState {
+            cfg,
+            tray_hwnd,
+            popup_hwnd,
+            osd_hwnd,
+            icons,
+            dev_icon_cache: HashMap::new(),
+            light_taskbar: light_tb,
+            dark_popup,
+            last_icon_key: (0, false, !light_tb),
+            last_tray_tip: String::new(),
+            taskbar_created_msg: tb_msg,
+            devices: Vec::new(),
+            sessions: Vec::new(),
+            selected_dev_id: None,
+            master_vol: 0,
+            master_muted: false,
+            hits: Vec::new(),
+            hover_idx: None,
+            pressed_idx: None,
+            tracking_mouse: false,
+            drag: None,
+            drag_cache: DragCache::empty(),
+            scroll_y: 0,
+            max_scroll: 0,
+            sessions_clip_rc: Rect::default(),
+            app_icons: HashMap::new(),
+            osd_text: String::new(),
+            hotkey_failures: Vec::new(),
+            last_deactivate_tick: 0,
+            last_self_osd_tick: 0,
+            last_synced_vol_state: None,
+        });
+        STATE = Box::into_raw(boxed);
+        let st = &mut *STATE;
+        st.refresh_audio(false);
+        st.update_tray_icon(true);
+        st.register_hotkeys();
+        SetTimer(tray_hwnd, TIMER_TRAY_SYNC, 1500, ptr::null_mut());
+        crate::config::append_log(&format!(
+            "[START] volumey-rs ready: devices={} sessions={} hotkey_failures={}",
+            st.devices.len(),
+            st.sessions.len(),
+            st.hotkey_failures.len()
+        ));
+
+        if let Some(ms) = smoke_ms {
+            SetTimer(tray_hwnd, TIMER_SMOKE_EXIT, ms.max(50), ptr::null_mut());
+        }
+
+        let mut msg: Msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let mut owned = Box::from_raw(STATE);
+        STATE = ptr::null_mut();
+        owned.free_all_icons();
+        destroy_volume_icons(&mut owned.icons);
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_index_matches_volume_bands() {
+        assert_eq!(icon_index_for_volume(true, 100), 0);
+        assert_eq!(icon_index_for_volume(false, 0), 1);
+        assert_eq!(icon_index_for_volume(false, 20), 2);
+        assert_eq!(icon_index_for_volume(false, 50), 3);
+        assert_eq!(icon_index_for_volume(false, 90), 4);
+    }
+
+    #[test]
+    fn osd_position_corners() {
+        let wa = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(compute_osd_rect(wa, 300, 46, OsdPosition::TopLeft, 20, 10), (10, 20));
+        assert_eq!(compute_osd_rect(wa, 300, 46, OsdPosition::TopRight, 20, 10), (1610, 20));
+        assert_eq!(compute_osd_rect(wa, 300, 46, OsdPosition::BottomLeft, 20, 10), (10, 974));
+        assert_eq!(compute_osd_rect(wa, 300, 46, OsdPosition::BottomRight, 20, 10), (1610, 974));
+    }
+
+    #[test]
+    fn embedded_tray_icos_are_valid_png_frames() {
+        let all = [
+            ICO_DARK_MUTE, ICO_DARK_LOW, ICO_DARK_MID, ICO_DARK_HIGH, ICO_DARK_NODEV,
+            ICO_LIGHT_MUTE, ICO_LIGHT_LOW, ICO_LIGHT_MID, ICO_LIGHT_HIGH, ICO_LIGHT_NODEV,
+        ];
+        let png_sig = b"\x89PNG\r\n\x1a\n";
+        for ico in all {
+            let frame = extract_ico_frame(ico).expect("valid ico frame");
+            assert!(frame.len() > 8 && &frame[..8] == png_sig);
+        }
+    }
+}

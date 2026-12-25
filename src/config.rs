@@ -1,0 +1,1132 @@
+use std::ffi::c_void;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+const HKEY_CURRENT_USER: isize = -2147483647;
+const KEY_READ: u32 = 0x20019;
+const KEY_SET_VALUE: u32 = 0x0002;
+const REG_SZ: u32 = 1;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        hkey: isize,
+        subkey: *const u16,
+        options: u32,
+        sam: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        name: *const u16,
+        reserved: *mut u32,
+        typ: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: isize,
+        name: *const u16,
+        reserved: u32,
+        dw_type: u32,
+        lp_data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: isize, name: *const u16) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppLang {
+    Ru,
+    En,
+}
+
+impl AppLang {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AppLang::Ru => "ru",
+            AppLang::En => "en",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("en") {
+            AppLang::En
+        } else {
+            AppLang::Ru
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OsdPosition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OsdPosition::TopLeft => "top_left",
+            OsdPosition::TopRight => "top_right",
+            OsdPosition::BottomLeft => "bottom_left",
+            OsdPosition::BottomRight => "bottom_right",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top_left" | "topleft" => OsdPosition::TopLeft,
+            "top_right" | "topright" => OsdPosition::TopRight,
+            "bottom_left" | "bottomleft" => OsdPosition::BottomLeft,
+            _ => OsdPosition::BottomRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub raw: String,
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleDeviceEntry {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityHotkey {
+    pub target_key: String,
+    pub label: String,
+    pub primary_hotkey: String, // up_hotkey for app, activate_hotkey for device
+    pub secondary_hotkey: String, // down_hotkey for app, mute_hotkey for device
+    pub mute_hotkey: String, // mute_hotkey for app, unused for device
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub theme_mode: ThemeMode,
+    pub language: AppLang,
+    pub volume_step: u32,
+    pub system_sounds_name: String,
+    pub volume_limit_enabled: bool,
+    pub volume_limit: u32,
+    pub sync_app_volume: bool,
+    pub prevent_balance_reset: bool,
+    pub music_app_name: String,
+    pub popup_enabled: bool,
+    pub always_on_top: bool,
+    pub device_view_at_bottom: bool,
+    pub display_device_icon_at_tray: bool,
+    pub auto_switch_on_device_select: bool,
+    pub remember_last_position: bool,
+    pub window_top: Option<i32>,
+    pub window_left: Option<i32>,
+    pub window_width: i32,
+    pub selected_screen_index: usize,
+    // OSD / notifications
+    pub osd_enabled: bool,
+    pub osd_position: OsdPosition,
+    pub osd_vertical_indent: i32,
+    pub osd_horizontal_indent: i32,
+    pub osd_display_sec: u32,
+    pub osd_react_all: bool,
+    // Global hotkeys
+    pub cycle_devices_hotkey: String,
+    pub open_mixer_hotkey: String,
+    pub volume_up_hotkey: String,
+    pub volume_down_hotkey: String,
+    pub device_mute_hotkey: String,
+    pub fg_volume_up_hotkey: String,
+    pub fg_volume_down_hotkey: String,
+    pub fg_volume_mute_hotkey: String,
+    // Lists
+    pub cycle_devices: Vec<CycleDeviceEntry>,
+    pub app_hotkeys: Vec<EntityHotkey>,
+    pub device_hotkeys: Vec<EntityHotkey>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Auto,
+            language: AppLang::Ru,
+            volume_step: 2,
+            system_sounds_name: String::new(),
+            volume_limit_enabled: false,
+            volume_limit: 100,
+            sync_app_volume: false,
+            prevent_balance_reset: true,
+            music_app_name: String::new(),
+            popup_enabled: true,
+            always_on_top: true,
+            device_view_at_bottom: false,
+            display_device_icon_at_tray: false,
+            auto_switch_on_device_select: true,
+            remember_last_position: false,
+            window_top: None,
+            window_left: None,
+            window_width: 392,
+            selected_screen_index: 0,
+            osd_enabled: false,
+            osd_position: OsdPosition::BottomRight,
+            osd_vertical_indent: 16,
+            osd_horizontal_indent: 16,
+            osd_display_sec: 2,
+            osd_react_all: false,
+            cycle_devices_hotkey: String::new(),
+            open_mixer_hotkey: String::new(),
+            volume_up_hotkey: String::new(),
+            volume_down_hotkey: String::new(),
+            device_mute_hotkey: String::new(),
+            fg_volume_up_hotkey: String::new(),
+            fg_volume_down_hotkey: String::new(),
+            fg_volume_mute_hotkey: String::new(),
+            cycle_devices: Vec::new(),
+            app_hotkeys: Vec::new(),
+            device_hotkeys: Vec::new(),
+        }
+    }
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".volumey_rs_write_probe.{}.tmp", std::process::id()));
+    let ok = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+        .is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
+}
+
+pub fn choose_storage_dir(exe_dir: &Path, appdata_opt: Option<&Path>) -> PathBuf {
+    if dir_is_writable(exe_dir) {
+        return exe_dir.to_path_buf();
+    }
+    if let Some(appdata) = appdata_opt {
+        let fallback = appdata.join("VolumeyRS");
+        let _ = std::fs::create_dir_all(&fallback);
+        return fallback;
+    }
+    exe_dir.to_path_buf()
+}
+
+fn resolve_storage_dir() -> &'static PathBuf {
+    static STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    STORAGE_DIR.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        choose_storage_dir(&exe_dir, appdata.as_deref())
+    })
+}
+
+pub fn ini_path_next_to_exe() -> PathBuf {
+    resolve_storage_dir().join("volumey_rs.ini")
+}
+
+pub fn log_path_next_to_exe() -> PathBuf {
+    resolve_storage_dir().join("volumey_rs.log")
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn norm_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn read_run_value(name: &str) -> Option<String> {
+    let subkey = wide_null(RUN_SUBKEY);
+    let val_name = wide_null(name);
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey == 0 {
+        return None;
+    }
+    let mut val_type: u32 = 0;
+    let mut bytes_len: u32 = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut bytes_len,
+        )
+    };
+    let out = if q1 == 0 && val_type == REG_SZ && bytes_len >= 2 {
+        let mut buf = vec![0u16; (bytes_len as usize / 2) + 1];
+        let mut actual = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual,
+            )
+        };
+        if q2 == 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe { RegCloseKey(hkey) };
+    out
+}
+
+pub fn is_launch_at_startup() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let cur = norm_exe_path(&exe.to_string_lossy());
+    for name in ["VolumeyRS", "Volumey"] {
+        if let Some(val) = read_run_value(name) {
+            if norm_exe_path(&val) == cur {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn set_launch_at_startup(enable: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let cur = norm_exe_path(&exe.to_string_lossy());
+    let quoted = format!("\"{}\"", exe.display());
+    let subkey = wide_null(RUN_SUBKEY);
+    let mut hkey: isize = 0;
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey == 0 {
+        return Err(format!("RegOpenKeyExW failed: {rc}"));
+    }
+
+    let res = if enable {
+        let target_name = if read_run_value("Volumey")
+            .map(|v| norm_exe_path(&v) == cur)
+            .unwrap_or(false)
+        {
+            "Volumey"
+        } else {
+            "VolumeyRS"
+        };
+        let w_name = wide_null(target_name);
+        let w_val = wide_null(&quoted);
+        let cb = (w_val.len() * 2) as u32;
+        let s_rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                w_name.as_ptr(),
+                0,
+                REG_SZ,
+                w_val.as_ptr() as *const u8,
+                cb,
+            )
+        };
+        if s_rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW({target_name}) failed: {s_rc}"))
+        }
+    } else {
+        let mut err: Option<String> = None;
+        let w_rs = wide_null("VolumeyRS");
+        let d_rs = unsafe { RegDeleteValueW(hkey, w_rs.as_ptr()) };
+        if d_rs != 0 && d_rs != ERROR_FILE_NOT_FOUND {
+            err = Some(format!("RegDeleteValueW(VolumeyRS) failed: {d_rs}"));
+        }
+        if read_run_value("Volumey")
+            .map(|v| norm_exe_path(&v) == cur)
+            .unwrap_or(false)
+        {
+            let w_v = wide_null("Volumey");
+            let d_v = unsafe { RegDeleteValueW(hkey, w_v.as_ptr()) };
+            if d_v != 0 && d_v != ERROR_FILE_NOT_FOUND && err.is_none() {
+                err = Some(format!("RegDeleteValueW(Volumey) failed: {d_v}"));
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    };
+    unsafe { RegCloseKey(hkey) };
+    res
+}
+
+fn parse_bool(val: &str, default: bool) -> bool {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn escape_ini_pipe(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_ini_pipe(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let c1 = chars.peek().copied();
+            if c1 == Some('7') || c1 == Some('2') {
+                let first = chars.next().unwrap();
+                if let Some(second) = chars.peek().copied() {
+                    if first == '7' && (second == 'C' || second == 'c') {
+                        chars.next();
+                        out.push('|');
+                        continue;
+                    }
+                    if first == '2' && second == '5' {
+                        chars.next();
+                        out.push('%');
+                        continue;
+                    }
+                }
+                out.push('%');
+                out.push(first);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_entity_hotkey(val: &str) -> Option<EntityHotkey> {
+    let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        return None;
+    }
+    Some(EntityHotkey {
+        target_key: unescape_ini_pipe(parts[0]),
+        label: unescape_ini_pipe(parts.get(1).copied().unwrap_or("")),
+        primary_hotkey: unescape_ini_pipe(parts.get(2).copied().unwrap_or("")),
+        secondary_hotkey: unescape_ini_pipe(parts.get(3).copied().unwrap_or("")),
+        mute_hotkey: unescape_ini_pipe(parts.get(4).copied().unwrap_or("")),
+    })
+}
+
+pub fn parse_ini(content: &str) -> AppConfig {
+    let mut cfg = AppConfig::default();
+    let mut indexed_devices: Vec<(usize, CycleDeviceEntry)> = Vec::new();
+    let mut indexed_app_hks: Vec<(usize, EntityHotkey)> = Vec::new();
+    let mut indexed_dev_hks: Vec<(usize, EntityHotkey)> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        let key = line[..eq].trim().to_ascii_lowercase();
+        let val = line[eq + 1..].trim();
+        match key.as_str() {
+            "theme_mode" => cfg.theme_mode = ThemeMode::parse(val),
+            "language" => cfg.language = AppLang::parse(val),
+            "volume_step" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.volume_step = v.clamp(1, 20);
+                }
+            }
+            "system_sounds_name" => cfg.system_sounds_name = val.to_string(),
+            "volume_limit_enabled" => {
+                cfg.volume_limit_enabled = parse_bool(val, cfg.volume_limit_enabled)
+            }
+            "volume_limit" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.volume_limit = v.clamp(10, 100);
+                }
+            }
+            "sync_app_volume" => cfg.sync_app_volume = parse_bool(val, cfg.sync_app_volume),
+            "prevent_balance_reset" => {
+                cfg.prevent_balance_reset = parse_bool(val, cfg.prevent_balance_reset)
+            }
+            "music_app_name" => cfg.music_app_name = val.to_string(),
+            "popup_enabled" => cfg.popup_enabled = parse_bool(val, cfg.popup_enabled),
+            "always_on_top" => cfg.always_on_top = parse_bool(val, cfg.always_on_top),
+            "device_view_at_bottom" => {
+                cfg.device_view_at_bottom = parse_bool(val, cfg.device_view_at_bottom)
+            }
+            "display_device_icon_at_tray" => {
+                cfg.display_device_icon_at_tray = parse_bool(val, cfg.display_device_icon_at_tray)
+            }
+            "auto_switch_on_device_select" => {
+                cfg.auto_switch_on_device_select = parse_bool(val, cfg.auto_switch_on_device_select)
+            }
+            "remember_last_position" => {
+                cfg.remember_last_position = parse_bool(val, cfg.remember_last_position)
+            }
+            "window_top" => cfg.window_top = val.parse::<i32>().ok(),
+            "window_left" => cfg.window_left = val.parse::<i32>().ok(),
+            "window_width" => {
+                if let Ok(w) = val.parse::<i32>() {
+                    cfg.window_width = w.clamp(340, 560);
+                }
+            }
+            "selected_screen_index" => {
+                if let Ok(idx) = val.parse::<usize>() {
+                    cfg.selected_screen_index = idx;
+                }
+            }
+            "osd_enabled" => cfg.osd_enabled = parse_bool(val, cfg.osd_enabled),
+            "osd_position" => cfg.osd_position = OsdPosition::parse(val),
+            "osd_vertical_indent" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    cfg.osd_vertical_indent = v.clamp(0, 400);
+                }
+            }
+            "osd_horizontal_indent" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    cfg.osd_horizontal_indent = v.clamp(0, 400);
+                }
+            }
+            "osd_display_sec" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.osd_display_sec = v.clamp(1, 15);
+                }
+            }
+            "osd_react_all" => cfg.osd_react_all = parse_bool(val, cfg.osd_react_all),
+            "cycle_devices_hotkey" => cfg.cycle_devices_hotkey = val.to_string(),
+            "open_mixer_hotkey" => cfg.open_mixer_hotkey = val.to_string(),
+            "volume_up_hotkey" => cfg.volume_up_hotkey = val.to_string(),
+            "volume_down_hotkey" => cfg.volume_down_hotkey = val.to_string(),
+            "device_mute_hotkey" => cfg.device_mute_hotkey = val.to_string(),
+            "fg_volume_up_hotkey" => cfg.fg_volume_up_hotkey = val.to_string(),
+            "fg_volume_down_hotkey" => cfg.fg_volume_down_hotkey = val.to_string(),
+            "fg_volume_mute_hotkey" => cfg.fg_volume_mute_hotkey = val.to_string(),
+            other => {
+                if let Some(num_s) = other.strip_prefix("cycle_device_") {
+                    if let Ok(idx) = num_s.parse::<usize>() {
+                        if !val.is_empty() {
+                            let (id, name) = if let Some(sep) = val.find('|') {
+                                (
+                                    unescape_ini_pipe(val[..sep].trim()),
+                                    unescape_ini_pipe(val[sep + 1..].trim()),
+                                )
+                            } else {
+                                (unescape_ini_pipe(val), String::new())
+                            };
+                            indexed_devices.push((idx, CycleDeviceEntry { id, name }));
+                        }
+                    }
+                } else if let Some(num_s) = other.strip_prefix("app_hotkey_") {
+                    if let Ok(idx) = num_s.parse::<usize>() {
+                        if let Some(e) = parse_entity_hotkey(val) {
+                            indexed_app_hks.push((idx, e));
+                        }
+                    }
+                } else if let Some(num_s) = other.strip_prefix("device_hotkey_") {
+                    if let Ok(idx) = num_s.parse::<usize>() {
+                        if let Some(e) = parse_entity_hotkey(val) {
+                            indexed_dev_hks.push((idx, e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    indexed_devices.sort_by_key(|(i, _)| *i);
+    cfg.cycle_devices = indexed_devices.into_iter().map(|(_, e)| e).collect();
+    indexed_app_hks.sort_by_key(|(i, _)| *i);
+    cfg.app_hotkeys = indexed_app_hks.into_iter().map(|(_, e)| e).collect();
+    indexed_dev_hks.sort_by_key(|(i, _)| *i);
+    cfg.device_hotkeys = indexed_dev_hks.into_iter().map(|(_, e)| e).collect();
+    cfg
+}
+
+pub fn serialize_ini(cfg: &AppConfig) -> String {
+    let mut out = String::new();
+    out.push_str("# volumey-rs configuration (UTF-8, edit via Settings UI or Notepad)\n");
+    out.push_str(&format!("theme_mode={}\n", cfg.theme_mode.as_str()));
+    out.push_str(&format!("language={}\n", cfg.language.as_str()));
+    out.push_str(&format!("volume_step={}\n", cfg.volume_step.clamp(1, 20)));
+    out.push_str(&format!("system_sounds_name={}\n", cfg.system_sounds_name));
+    out.push_str(&format!("volume_limit_enabled={}\n", cfg.volume_limit_enabled));
+    out.push_str(&format!("volume_limit={}\n", cfg.volume_limit.clamp(10, 100)));
+    out.push_str(&format!("sync_app_volume={}\n", cfg.sync_app_volume));
+    out.push_str(&format!("prevent_balance_reset={}\n", cfg.prevent_balance_reset));
+    out.push_str(&format!("music_app_name={}\n", cfg.music_app_name));
+    out.push_str(&format!("popup_enabled={}\n", cfg.popup_enabled));
+    out.push_str(&format!("always_on_top={}\n", cfg.always_on_top));
+    out.push_str(&format!("device_view_at_bottom={}\n", cfg.device_view_at_bottom));
+    out.push_str(&format!("display_device_icon_at_tray={}\n", cfg.display_device_icon_at_tray));
+    out.push_str(&format!(
+        "auto_switch_on_device_select={}\n",
+        cfg.auto_switch_on_device_select
+    ));
+    out.push_str(&format!("remember_last_position={}\n", cfg.remember_last_position));
+    if let Some(t) = cfg.window_top {
+        out.push_str(&format!("window_top={t}\n"));
+    }
+    if let Some(l) = cfg.window_left {
+        out.push_str(&format!("window_left={l}\n"));
+    }
+    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(340, 560)));
+    out.push_str(&format!("selected_screen_index={}\n", cfg.selected_screen_index));
+    out.push_str(&format!("osd_enabled={}\n", cfg.osd_enabled));
+    out.push_str(&format!("osd_position={}\n", cfg.osd_position.as_str()));
+    out.push_str(&format!("osd_vertical_indent={}\n", cfg.osd_vertical_indent.clamp(0, 400)));
+    out.push_str(&format!("osd_horizontal_indent={}\n", cfg.osd_horizontal_indent.clamp(0, 400)));
+    out.push_str(&format!("osd_display_sec={}\n", cfg.osd_display_sec.clamp(1, 15)));
+    out.push_str(&format!("osd_react_all={}\n", cfg.osd_react_all));
+    out.push_str(&format!("cycle_devices_hotkey={}\n", cfg.cycle_devices_hotkey));
+    out.push_str(&format!("open_mixer_hotkey={}\n", cfg.open_mixer_hotkey));
+    out.push_str(&format!("volume_up_hotkey={}\n", cfg.volume_up_hotkey));
+    out.push_str(&format!("volume_down_hotkey={}\n", cfg.volume_down_hotkey));
+    out.push_str(&format!("device_mute_hotkey={}\n", cfg.device_mute_hotkey));
+    out.push_str(&format!("fg_volume_up_hotkey={}\n", cfg.fg_volume_up_hotkey));
+    out.push_str(&format!("fg_volume_down_hotkey={}\n", cfg.fg_volume_down_hotkey));
+    out.push_str(&format!("fg_volume_mute_hotkey={}\n", cfg.fg_volume_mute_hotkey));
+    for (i, d) in cfg.cycle_devices.iter().enumerate() {
+        out.push_str(&format!(
+            "cycle_device_{}={} | {}\n",
+            i + 1,
+            escape_ini_pipe(&d.id),
+            escape_ini_pipe(&d.name)
+        ));
+    }
+    for (i, h) in cfg.app_hotkeys.iter().enumerate() {
+        out.push_str(&format!(
+            "app_hotkey_{}={} | {} | {} | {} | {}\n",
+            i + 1,
+            escape_ini_pipe(&h.target_key),
+            escape_ini_pipe(&h.label),
+            escape_ini_pipe(&h.primary_hotkey),
+            escape_ini_pipe(&h.secondary_hotkey),
+            escape_ini_pipe(&h.mute_hotkey)
+        ));
+    }
+    for (i, h) in cfg.device_hotkeys.iter().enumerate() {
+        out.push_str(&format!(
+            "device_hotkey_{}={} | {} | {} | {}\n",
+            i + 1,
+            escape_ini_pipe(&h.target_key),
+            escape_ini_pipe(&h.label),
+            escape_ini_pipe(&h.primary_hotkey),
+            escape_ini_pipe(&h.secondary_hotkey)
+        ));
+    }
+    out
+}
+
+pub fn load_config(path: &Path) -> AppConfig {
+    match fs::read_to_string(path) {
+        Ok(s) => parse_ini(&s),
+        Err(_) => AppConfig::default(),
+    }
+}
+
+pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let text = serialize_ini(cfg);
+    let pid = std::process::id();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!("volumey_rs.ini.tmp.{pid}.{ts}"));
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+    f.write_all(text.as_bytes())
+        .and_then(|_| f.flush())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("write tmp: {e}")
+        })?;
+    drop(f);
+    let src_w: Vec<u16> = tmp.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err("MoveFileExW failed saving volumey_rs.ini".to_string());
+    }
+    Ok(())
+}
+
+pub fn clamp_volume_with_limit(vol: u32, cfg: &AppConfig) -> u32 {
+    let cap = if cfg.volume_limit_enabled {
+        cfg.volume_limit.clamp(10, 100)
+    } else {
+        100
+    };
+    vol.min(cap)
+}
+
+pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut mods = 0u32;
+    let mut vk: Option<u32> = None;
+    for part in trimmed.split('+') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("empty token in hotkey '{raw}'"));
+        }
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" => mods |= MOD_WIN,
+            _ => {
+                if vk.is_some() {
+                    return Err(format!("multiple keys in hotkey '{raw}'"));
+                }
+                vk = Some(parse_vk(&low).ok_or_else(|| format!("unknown key '{tok}' in '{raw}'"))?);
+            }
+        }
+    }
+    let key = vk.ok_or_else(|| format!("missing key in hotkey '{raw}'"))?;
+    Ok(Some(HotkeySpec {
+        raw: trimmed.to_string(),
+        modifiers: mods,
+        vk: key,
+    }))
+}
+
+pub fn format_hotkey_from_vk(mods: u32, vk: u32) -> Option<String> {
+    // Ignore bare modifier presses
+    if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if (mods & MOD_CONTROL) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (mods & MOD_ALT) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        parts.push("Shift".to_string());
+    }
+    if (mods & MOD_WIN) != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(vk_to_name(vk));
+    Some(parts.join("+"))
+}
+
+fn vk_to_name(vk: u32) -> String {
+    match vk {
+        0xB2 => "MediaStop".to_string(),
+        0xB3 => "MediaPlayPause".to_string(),
+        0xB0 => "MediaNext".to_string(),
+        0xB1 => "MediaPrev".to_string(),
+        0xAF => "VolumeUp".to_string(),
+        0xAE => "VolumeDown".to_string(),
+        0xAD => "VolumeMute".to_string(),
+        0x0D => "Enter".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x13 => "Pause".to_string(),
+        0x14 => "CapsLock".to_string(),
+        0x2C => "PrintScreen".to_string(),
+        0x90 => "NumLock".to_string(),
+        0x91 => "ScrollLock".to_string(),
+        0x26 => "Up".to_string(),
+        0x28 => "Down".to_string(),
+        0x25 => "Left".to_string(),
+        0x27 => "Right".to_string(),
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0xBB => "Plus".to_string(),
+        0xBD => "Minus".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x1B => "Esc".to_string(),
+        0x60..=0x69 => format!("Numpad{}", vk - 0x60),
+        0x6A => "NumMul".to_string(),
+        0x6B => "NumAdd".to_string(),
+        0x6D => "NumSub".to_string(),
+        0x6E => "NumDecimal".to_string(),
+        0x6F => "NumDiv".to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+fn parse_vk(low: &str) -> Option<u32> {
+    match low {
+        "mediastop" | "media_stop" | "stop" => return Some(0xB2),
+        "mediaplaypause" | "media_play_pause" | "playpause" => return Some(0xB3),
+        "medianext" | "media_next" | "nexttrack" => return Some(0xB0),
+        "mediaprev" | "media_prev" | "prevtrack" => return Some(0xB1),
+        "volumeup" | "volume_up" => return Some(0xAF),
+        "volumedown" | "volume_down" => return Some(0xAE),
+        "volumemute" | "volume_mute" | "mute" => return Some(0xAD),
+        "enter" | "return" => return Some(0x0D),
+        "backspace" | "bksp" => return Some(0x08),
+        "pause" | "break" => return Some(0x13),
+        "capslock" | "caps" => return Some(0x14),
+        "printscreen" | "prtsc" => return Some(0x2C),
+        "numlock" => return Some(0x90),
+        "scrolllock" => return Some(0x91),
+        "up" => return Some(0x26),
+        "down" => return Some(0x28),
+        "left" => return Some(0x25),
+        "right" => return Some(0x27),
+        "space" => return Some(0x20),
+        "tab" => return Some(0x09),
+        "home" => return Some(0x24),
+        "end" => return Some(0x23),
+        "pageup" | "pgup" => return Some(0x21),
+        "pagedown" | "pgdn" => return Some(0x22),
+        "plus" | "add" | "oem_plus" => return Some(0xBB),
+        "minus" | "sub" | "oem_minus" => return Some(0xBD),
+        "insert" | "ins" => return Some(0x2D),
+        "delete" | "del" => return Some(0x2E),
+        "esc" | "escape" => return Some(0x1B),
+        "numadd" => return Some(0x6B),
+        "numsub" => return Some(0x6D),
+        "nummul" => return Some(0x6A),
+        "numdiv" => return Some(0x6F),
+        "numdecimal" | "numdot" => return Some(0x6E),
+        _ => {}
+    }
+    if let Some(n_s) = low.strip_prefix("numpad") {
+        if let Ok(n) = n_s.parse::<u32>() {
+            if n <= 9 {
+                return Some(0x60 + n);
+            }
+        }
+    }
+    if let Some(hex_s) = low.strip_prefix("0x") {
+        if let Ok(v) = u32::from_str_radix(hex_s, 16) {
+            if (1..=0xFE).contains(&v) {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    if let Some(f_s) = low.strip_prefix('f') {
+        if let Ok(n) = f_s.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + (n - 1));
+            }
+        }
+    }
+    let bytes = low.as_bytes();
+    if bytes.len() == 1 {
+        let ch = bytes[0];
+        if ch.is_ascii_lowercase() {
+            return Some((ch - b'a' + b'A') as u32);
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch as u32);
+        }
+    }
+    None
+}
+
+pub fn append_log(msg: &str) {
+    let p = log_path_next_to_exe();
+    if let Ok(meta) = fs::metadata(&p) {
+        if meta.len() > MAX_LOG_BYTES {
+            let bak = PathBuf::from(format!("{}.1", p.display()));
+            let _ = fs::remove_file(&bak);
+            if fs::rename(&p, &bak).is_err() {
+                let _ = fs::copy(&p, &bak);
+                let _ = fs::write(&p, b"");
+            }
+        }
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+#[allow(dead_code)]
+pub fn _keep_c_void(_: *mut c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_full_parity_roundtrip() {
+        let cfg = AppConfig {
+            theme_mode: ThemeMode::Light,
+            language: AppLang::En,
+            volume_step: 4,
+            system_sounds_name: "System Sounds".to_string(),
+            volume_limit_enabled: true,
+            volume_limit: 80,
+            sync_app_volume: true,
+            prevent_balance_reset: true,
+            music_app_name: "spotify.exe".to_string(),
+            popup_enabled: true,
+            always_on_top: false,
+            device_view_at_bottom: true,
+            display_device_icon_at_tray: true,
+            auto_switch_on_device_select: false,
+            remember_last_position: true,
+            window_top: Some(250),
+            window_left: Some(1200),
+            window_width: 440,
+            selected_screen_index: 1,
+            osd_enabled: true,
+            osd_position: OsdPosition::TopLeft,
+            osd_vertical_indent: 32,
+            osd_horizontal_indent: 24,
+            osd_display_sec: 4,
+            osd_react_all: true,
+            cycle_devices_hotkey: "Ctrl+Alt+F9".to_string(),
+            open_mixer_hotkey: "Ctrl+Alt+V".to_string(),
+            volume_up_hotkey: "Ctrl+Numpad8".to_string(),
+            volume_down_hotkey: "Ctrl+Numpad2".to_string(),
+            device_mute_hotkey: "Ctrl+Pause".to_string(),
+            fg_volume_up_hotkey: "Alt+NumAdd".to_string(),
+            fg_volume_down_hotkey: "Alt+NumSub".to_string(),
+            fg_volume_mute_hotkey: "Alt+Num0".to_string(),
+            cycle_devices: vec![
+                CycleDeviceEntry {
+                    id: "{id1}".to_string(),
+                    name: "Динамики (HD Audio)".to_string(),
+                },
+                CycleDeviceEntry {
+                    id: "{id2}".to_string(),
+                    name: "Колонка BT (Mini Stereo)".to_string(),
+                },
+            ],
+            app_hotkeys: vec![EntityHotkey {
+                target_key: "chrome.exe".to_string(),
+                label: "Chrome".to_string(),
+                primary_hotkey: "Ctrl+Shift+Up".to_string(),
+                secondary_hotkey: "Ctrl+Shift+Down".to_string(),
+                mute_hotkey: "Ctrl+Shift+M".to_string(),
+            }],
+            device_hotkeys: vec![EntityHotkey {
+                target_key: "{id2}".to_string(),
+                label: "BT".to_string(),
+                primary_hotkey: "Ctrl+Alt+1".to_string(),
+                secondary_hotkey: "Ctrl+Alt+2".to_string(),
+                mute_hotkey: String::new(),
+            }],
+        };
+        let s = serialize_ini(&cfg);
+        let p = parse_ini(&s);
+        assert_eq!(p.theme_mode, ThemeMode::Light);
+        assert_eq!(p.language, AppLang::En);
+        assert_eq!(p.volume_step, 4);
+        assert_eq!(p.volume_limit, 80);
+        assert!(p.volume_limit_enabled);
+        assert!(p.sync_app_volume);
+        assert!(p.prevent_balance_reset);
+        assert_eq!(p.music_app_name, "spotify.exe");
+        assert!(!p.always_on_top);
+        assert!(p.device_view_at_bottom);
+        assert!(p.display_device_icon_at_tray);
+        assert!(!p.auto_switch_on_device_select);
+        assert!(p.remember_last_position);
+        assert_eq!(p.window_top, Some(250));
+        assert_eq!(p.window_left, Some(1200));
+        assert_eq!(p.window_width, 440);
+        assert_eq!(p.selected_screen_index, 1);
+        assert_eq!(p.osd_position, OsdPosition::TopLeft);
+        assert_eq!(p.osd_vertical_indent, 32);
+        assert_eq!(p.osd_horizontal_indent, 24);
+        assert_eq!(p.osd_display_sec, 4);
+        assert!(p.osd_react_all);
+        assert_eq!(p.cycle_devices[1].name, "Колонка BT (Mini Stereo)");
+        assert_eq!(p.app_hotkeys.len(), 1);
+        assert_eq!(p.app_hotkeys[0].mute_hotkey, "Ctrl+Shift+M");
+        assert_eq!(p.device_hotkeys.len(), 1);
+        assert_eq!(p.device_hotkeys[0].secondary_hotkey, "Ctrl+Alt+2");
+        assert_eq!(p.fg_volume_mute_hotkey, "Alt+Num0");
+    }
+
+    #[test]
+    fn default_config_has_clean_empty_cycle_hotkey() {
+        let cfg = AppConfig::default();
+        assert!(cfg.cycle_devices_hotkey.is_empty());
+        assert!(cfg.fg_volume_mute_hotkey.is_empty());
+    }
+
+    #[test]
+    fn choose_storage_dir_prefers_writable_and_falls_back_on_unwritable() {
+        let tmp = std::env::temp_dir().join(format!("volumey_rs_stor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let appdata = tmp.join("appdata");
+        assert_eq!(choose_storage_dir(&tmp, Some(&appdata)), tmp);
+        let missing = tmp.join("does_not_exist_readonly_dir");
+        let chosen = choose_storage_dir(&missing, Some(&appdata));
+        assert_eq!(chosen, appdata.join("VolumeyRS"));
+        assert!(chosen.is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn norm_exe_path_strips_quotes_and_normalizes_case() {
+        assert_eq!(
+            norm_exe_path("  \"C:/Tools/VolumeyRS/volumey-rs.exe\"  "),
+            "c:\\tools\\volumeyrs\\volumey-rs.exe"
+        );
+    }
+
+    #[test]
+    fn ini_pipe_escape_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.cycle_devices.push(CycleDeviceEntry {
+            id: "dev|1".to_string(),
+            name: "Speakers | HD Audio (100%)".to_string(),
+        });
+        cfg.app_hotkeys.push(EntityHotkey {
+            target_key: "app|main.exe".to_string(),
+            label: "Player | Hi-Fi 50%".to_string(),
+            primary_hotkey: "Ctrl+Up".to_string(),
+            secondary_hotkey: "Ctrl+Down".to_string(),
+            mute_hotkey: "Ctrl+M".to_string(),
+        });
+        let ini = serialize_ini(&cfg);
+        let parsed = parse_ini(&ini);
+        assert_eq!(parsed.cycle_devices[0].id, "dev|1");
+        assert_eq!(parsed.cycle_devices[0].name, "Speakers | HD Audio (100%)");
+        assert_eq!(parsed.app_hotkeys[0].target_key, "app|main.exe");
+        assert_eq!(parsed.app_hotkeys[0].label, "Player | Hi-Fi 50%");
+    }
+
+    #[test]
+    fn parse_and_format_extended_hotkeys() {
+        for raw in ["Ctrl+Alt+F9", "Ctrl+Numpad5", "Alt+Enter", "Shift+Pause", "Alt+NumAdd", "Win+F12"] {
+            let hk = parse_hotkey(raw).unwrap().unwrap();
+            let fmt = format_hotkey_from_vk(hk.modifiers, hk.vk).unwrap();
+            let hk2 = parse_hotkey(&fmt).unwrap().unwrap();
+            assert_eq!(hk.modifiers, hk2.modifiers);
+            assert_eq!(hk.vk, hk2.vk);
+        }
+        assert!(format_hotkey_from_vk(MOD_CONTROL, 0x11).is_none());
+        assert!(parse_hotkey("Ctrl+UnknownKey").is_err());
+        assert!(parse_hotkey("Ctrl+").is_err());
+    }
+
+    #[test]
+    fn volume_limit_clamp_and_fuzz() {
+        let mut cfg = AppConfig::default();
+        cfg.volume_limit_enabled = true;
+        cfg.volume_limit = 65;
+        assert_eq!(clamp_volume_with_limit(95, &cfg), 65);
+        assert_eq!(clamp_volume_with_limit(40, &cfg), 40);
+        cfg.volume_limit_enabled = false;
+        assert_eq!(clamp_volume_with_limit(95, &cfg), 95);
+
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let alpha = b"abc=|+0123456789\n_";
+        for _ in 0..200 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = ((seed >> 32) % 80) as usize;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                s.push(alpha[((seed >> 40) as usize) % alpha.len()] as char);
+            }
+            let _ = parse_ini(&s);
+            let _ = parse_hotkey(&s);
+        }
+    }
+}

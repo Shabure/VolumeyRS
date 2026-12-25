@@ -1,0 +1,179 @@
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod config;
+mod gdiplus;
+mod settings_ui;
+mod theme;
+mod ui;
+
+use std::ffi::c_void;
+use std::io::Write;
+use std::ptr;
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn AttachConsole(pid: u32) -> i32;
+    fn GetStdHandle(which: u32) -> *mut c_void;
+    fn GetFileType(h: *mut c_void) -> u32;
+}
+
+fn ensure_stdout_attached() {
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || GetFileType(h) == 0 {
+            let _ = AttachConsole(u32::MAX);
+        }
+    }
+}
+
+fn safe_out(s: &str) {
+    let mut o = std::io::stdout();
+    let _ = writeln!(o, "{s}");
+    let _ = o.flush();
+}
+
+fn safe_err(s: &str) {
+    let mut e = std::io::stderr();
+    let _ = writeln!(e, "{s}");
+    let _ = e.flush();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        ensure_stdout_attached();
+        match args[0].as_str() {
+            "--version" => {
+                safe_out(&format!("volumey-rs {} (Fluent Light/Dark + Settings UI)", env!("CARGO_PKG_VERSION")));
+                return;
+            }
+            "--render-preview" => {
+                if args.len() < 3 {
+                    safe_err("[ERROR] Usage: --render-preview <light.bmp> <dark.bmp>");
+                    std::process::exit(1);
+                }
+                if let Err(e) = ui::render_preview_bmp(&args[1], false) {
+                    safe_err(&format!("[ERROR] light preview: {e}"));
+                    std::process::exit(1);
+                }
+                if let Err(e) = ui::render_preview_bmp(&args[2], true) {
+                    safe_err(&format!("[ERROR] dark preview: {e}"));
+                    std::process::exit(1);
+                }
+                safe_out(&format!("[OK] Rendered previews: {} | {}", args[1], args[2]));
+                return;
+            }
+            "--list-devices" => {
+                if let Err(e) = audio::init_com() {
+                    safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
+                    std::process::exit(1);
+                }
+                match audio::list_playback_devices() {
+                    Ok(devs) => {
+                        for d in devs {
+                            let mark = if d.is_default { "*" } else { " " };
+                            let m = if d.muted { " [MUTED]" } else { "" };
+                            safe_out(&format!("[{mark}] {} | {} | {}%{m}", d.id, d.name, d.volume));
+                        }
+                    }
+                    Err(e) => {
+                        safe_err(&format!("[ERROR] list_playback_devices 0x{e:08X}"));
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--list-sessions" => {
+                if let Err(e) = audio::init_com() {
+                    safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
+                    std::process::exit(1);
+                }
+                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                match audio::list_sessions(None, &cfg) {
+                    Ok(items) => {
+                        for s in items {
+                            let st = if s.active { "ACTIVE" } else { "idle" };
+                            let m = if s.muted { " [MUTED]" } else { "" };
+                            safe_out(&format!("[{st}] {} | {}%{m} | {}", s.display_name, s.volume, s.key));
+                        }
+                    }
+                    Err(e) => {
+                        safe_err(&format!("[ERROR] list_sessions 0x{e:08X}"));
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--cycle-device" => {
+                if let Err(e) = audio::init_com() {
+                    safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
+                    std::process::exit(1);
+                }
+                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                match audio::cycle_device(&cfg.cycle_devices) {
+                    Ok(d) => safe_out(&format!("[OK] Switched default device to: {} ({})", d.name, d.id)),
+                    Err(e) => {
+                        safe_err(&format!("[ERROR] {e}"));
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--set-device" => {
+                if args.len() < 2 {
+                    safe_err("[ERROR] --set-device requires device id");
+                    std::process::exit(1);
+                }
+                if let Err(e) = audio::init_com() {
+                    safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
+                    std::process::exit(1);
+                }
+                match audio::set_default_device(&args[1]) {
+                    Ok(()) => safe_out(&format!("[OK] Default device set to {}", args[1])),
+                    Err(e) => {
+                        safe_err(&format!("[ERROR] SetDefaultEndpoint 0x{e:08X}"));
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--smoke-ms" => {
+                let ms: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(250);
+                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                let code = ui::run_tray(cfg, Some(ms));
+                std::process::exit(code);
+            }
+            other => {
+                safe_err(&format!("Unknown arg: {other}"));
+                safe_err("Usage: volumey-rs [--version|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let mutex_name: Vec<u16> = "Local\\VolumeyRS_SingleInstance_v1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_mutex = unsafe { CreateMutexW(ptr::null_mut(), 1, mutex_name.as_ptr()) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if !h_mutex.is_null() {
+            unsafe { CloseHandle(h_mutex) };
+        }
+        return;
+    }
+
+    let cfg = config::load_config(&config::ini_path_next_to_exe());
+    let code = ui::run_tray(cfg, None);
+    if !h_mutex.is_null() {
+        unsafe { CloseHandle(h_mutex) };
+    }
+    std::process::exit(code);
+}

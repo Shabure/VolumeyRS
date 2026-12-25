@@ -1,0 +1,17 @@
+[package]
+name = "volumey-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight pure-Rust Win32 WASAPI tray mixer and audio device switcher"
+
+[[bin]]
+name = "volumey-rs"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
