@@ -151,6 +151,8 @@ pub struct EntityHotkey {
     pub primary_hotkey: String, // up_hotkey for app, activate_hotkey for device
     pub secondary_hotkey: String, // down_hotkey for app, mute_hotkey for device
     pub mute_hotkey: String, // mute_hotkey for app, unused for device
+    pub vol_up_hotkey: String, // device volume up hotkey
+    pub vol_down_hotkey: String, // device volume down hotkey
 }
 
 #[derive(Debug, Clone)]
@@ -290,8 +292,24 @@ fn wide_null(s: &str) -> Vec<u16> {
 }
 
 pub fn norm_exe_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').trim();
-    trimmed.replace('/', "\\").to_ascii_lowercase()
+    let trimmed = raw.trim();
+    let exe_only = if let Some(rest) = trimmed.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    } else {
+        let low = trimmed.to_ascii_lowercase();
+        let mut s = trimmed;
+        for flag in [" --minimized", " -minimized"] {
+            if low.ends_with(flag) {
+                s = &trimmed[..trimmed.len() - flag.len()];
+                break;
+            }
+        }
+        s
+    };
+    exe_only.trim().replace('/', "\\").to_ascii_lowercase()
 }
 
 fn read_run_value(name: &str) -> Option<String> {
@@ -375,16 +393,16 @@ pub fn set_launch_at_startup(enable: bool) -> Result<(), String> {
     }
 
     let res = if enable {
-        let target_name = if read_run_value("Volumey")
+        let existing_volumey = read_run_value("Volumey")
             .map(|v| norm_exe_path(&v) == cur)
-            .unwrap_or(false)
-        {
-            "Volumey"
+            .unwrap_or(false);
+        let (target_name, val_str) = if existing_volumey {
+            ("Volumey", format!("{quoted} --minimized"))
         } else {
-            "VolumeyRS"
+            ("VolumeyRS", format!("{quoted} --minimized"))
         };
         let w_name = wide_null(target_name);
-        let w_val = wide_null(&quoted);
+        let w_val = wide_null(&val_str);
         let cb = (w_val.len() * 2) as u32;
         let s_rc = unsafe {
             RegSetValueExW(
@@ -478,7 +496,7 @@ fn unescape_ini_pipe(raw: &str) -> String {
     out
 }
 
-fn parse_entity_hotkey(val: &str) -> Option<EntityHotkey> {
+fn parse_app_hotkey(val: &str) -> Option<EntityHotkey> {
     let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
     if parts.is_empty() || parts[0].is_empty() {
         return None;
@@ -489,6 +507,24 @@ fn parse_entity_hotkey(val: &str) -> Option<EntityHotkey> {
         primary_hotkey: unescape_ini_pipe(parts.get(2).copied().unwrap_or("")),
         secondary_hotkey: unescape_ini_pipe(parts.get(3).copied().unwrap_or("")),
         mute_hotkey: unescape_ini_pipe(parts.get(4).copied().unwrap_or("")),
+        vol_up_hotkey: String::new(),
+        vol_down_hotkey: String::new(),
+    })
+}
+
+fn parse_device_hotkey(val: &str) -> Option<EntityHotkey> {
+    let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        return None;
+    }
+    Some(EntityHotkey {
+        target_key: unescape_ini_pipe(parts[0]),
+        label: unescape_ini_pipe(parts.get(1).copied().unwrap_or("")),
+        primary_hotkey: unescape_ini_pipe(parts.get(2).copied().unwrap_or("")),
+        secondary_hotkey: unescape_ini_pipe(parts.get(3).copied().unwrap_or("")),
+        mute_hotkey: String::new(),
+        vol_up_hotkey: unescape_ini_pipe(parts.get(4).copied().unwrap_or("")),
+        vol_down_hotkey: unescape_ini_pipe(parts.get(5).copied().unwrap_or("")),
     })
 }
 
@@ -599,13 +635,13 @@ pub fn parse_ini(content: &str) -> AppConfig {
                     }
                 } else if let Some(num_s) = other.strip_prefix("app_hotkey_") {
                     if let Ok(idx) = num_s.parse::<usize>() {
-                        if let Some(e) = parse_entity_hotkey(val) {
+                        if let Some(e) = parse_app_hotkey(val) {
                             indexed_app_hks.push((idx, e));
                         }
                     }
                 } else if let Some(num_s) = other.strip_prefix("device_hotkey_") {
                     if let Ok(idx) = num_s.parse::<usize>() {
-                        if let Some(e) = parse_entity_hotkey(val) {
+                        if let Some(e) = parse_device_hotkey(val) {
                             indexed_dev_hks.push((idx, e));
                         }
                     }
@@ -686,12 +722,14 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     }
     for (i, h) in cfg.device_hotkeys.iter().enumerate() {
         out.push_str(&format!(
-            "device_hotkey_{}={} | {} | {} | {}\n",
+            "device_hotkey_{}={} | {} | {} | {} | {} | {}\n",
             i + 1,
             escape_ini_pipe(&h.target_key),
             escape_ini_pipe(&h.label),
             escape_ini_pipe(&h.primary_hotkey),
-            escape_ini_pipe(&h.secondary_hotkey)
+            escape_ini_pipe(&h.secondary_hotkey),
+            escape_ini_pipe(&h.vol_up_hotkey),
+            escape_ini_pipe(&h.vol_down_hotkey)
         ));
     }
     out
@@ -999,6 +1037,8 @@ mod tests {
                 primary_hotkey: "Ctrl+Shift+Up".to_string(),
                 secondary_hotkey: "Ctrl+Shift+Down".to_string(),
                 mute_hotkey: "Ctrl+Shift+M".to_string(),
+                vol_up_hotkey: String::new(),
+                vol_down_hotkey: String::new(),
             }],
             device_hotkeys: vec![EntityHotkey {
                 target_key: "{id2}".to_string(),
@@ -1006,6 +1046,8 @@ mod tests {
                 primary_hotkey: "Ctrl+Alt+1".to_string(),
                 secondary_hotkey: "Ctrl+Alt+2".to_string(),
                 mute_hotkey: String::new(),
+                vol_up_hotkey: "Ctrl+Alt+3".to_string(),
+                vol_down_hotkey: "Ctrl+Alt+4".to_string(),
             }],
         };
         let s = serialize_ini(&cfg);
@@ -1037,7 +1079,20 @@ mod tests {
         assert_eq!(p.app_hotkeys[0].mute_hotkey, "Ctrl+Shift+M");
         assert_eq!(p.device_hotkeys.len(), 1);
         assert_eq!(p.device_hotkeys[0].secondary_hotkey, "Ctrl+Alt+2");
+        assert_eq!(p.device_hotkeys[0].vol_up_hotkey, "Ctrl+Alt+3");
+        assert_eq!(p.device_hotkeys[0].vol_down_hotkey, "Ctrl+Alt+4");
         assert_eq!(p.fg_volume_mute_hotkey, "Alt+Num0");
+    }
+
+    #[test]
+    fn device_hotkey_legacy_4_field_parse() {
+        let ini = "device_hotkey_1={abc} | Speakers | Ctrl+1 | Ctrl+2\n";
+        let cfg = parse_ini(ini);
+        assert_eq!(cfg.device_hotkeys.len(), 1);
+        assert_eq!(cfg.device_hotkeys[0].primary_hotkey, "Ctrl+1");
+        assert_eq!(cfg.device_hotkeys[0].secondary_hotkey, "Ctrl+2");
+        assert!(cfg.device_hotkeys[0].vol_up_hotkey.is_empty());
+        assert!(cfg.device_hotkeys[0].vol_down_hotkey.is_empty());
     }
 
     #[test]
@@ -1067,6 +1122,14 @@ mod tests {
             norm_exe_path("  \"C:/Tools/VolumeyRS/volumey-rs.exe\"  "),
             "c:\\tools\\volumeyrs\\volumey-rs.exe"
         );
+        assert_eq!(
+            norm_exe_path("\"C:\\Tools\\VolumeyRS\\volumey-rs.exe\" --minimized"),
+            "c:\\tools\\volumeyrs\\volumey-rs.exe"
+        );
+        assert_eq!(
+            norm_exe_path("C:\\Tools\\VolumeyRS\\volumey-rs.exe -minimized"),
+            "c:\\tools\\volumeyrs\\volumey-rs.exe"
+        );
     }
 
     #[test]
@@ -1082,6 +1145,8 @@ mod tests {
             primary_hotkey: "Ctrl+Up".to_string(),
             secondary_hotkey: "Ctrl+Down".to_string(),
             mute_hotkey: "Ctrl+M".to_string(),
+            vol_up_hotkey: String::new(),
+            vol_down_hotkey: String::new(),
         });
         let ini = serialize_ini(&cfg);
         let parsed = parse_ini(&ini);

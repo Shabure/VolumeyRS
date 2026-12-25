@@ -36,6 +36,8 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_SHOW_MIXER: u32 = WM_APP + 2;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const HTCLIENT: u32 = 1;
 const TME_LEAVE: u32 = 0x0000_0002;
 const SM_CXSMICON: i32 = 49;
@@ -94,7 +96,7 @@ const HK_FG_UP: i32 = 6;
 const HK_FG_DOWN: i32 = 7;
 const HK_FG_MUTE: i32 = 8;
 const HK_APP_BASE: i32 = 100; // stride 3: up, down, mute
-const HK_DEV_BASE: i32 = 500; // stride 2: activate, mute
+const HK_DEV_BASE: i32 = 500; // stride 4: activate, mute, vol_up, vol_down
 
 const CMD_OPEN_MIXER: usize = 1001;
 const CMD_CYCLE_DEV: usize = 1002;
@@ -103,6 +105,8 @@ const CMD_SETTINGS: usize = 1004;
 const CMD_EDIT_INI: usize = 1005;
 const CMD_RELOAD_INI: usize = 1006;
 const CMD_EXIT: usize = 1007;
+const CMD_WIN_SOUND_SETTINGS: usize = 1008;
+const CMD_SOUND_CPL: usize = 1009;
 const CMD_DEV_BASE: usize = 2000;
 
 const TIMER_OSD_HIDE: usize = 10;
@@ -137,7 +141,7 @@ struct Msg {
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
-struct Point {
+pub struct Point {
     x: i32,
     y: i32,
 }
@@ -324,6 +328,7 @@ extern "system" {
         dw_data: isize,
     ) -> i32;
     fn GetMonitorInfoW(h_mon: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+    fn MonitorFromPoint(pt: Point, flags: u32) -> *mut c_void;
 }
 
 #[link(name = "gdi32")]
@@ -441,6 +446,54 @@ fn monitor_work_area(screen_index: usize) -> Rect {
     let mut wa = Rect::default();
     unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0) };
     wa
+}
+
+fn monitor_work_area_for_cursor() -> Option<(Rect, Point)> {
+    unsafe {
+        let mut pt = Point::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let h_mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if h_mon.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(h_mon, &mut mi) != 0 {
+            Some((mi.rc_work, pt))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn compute_popup_pos(wa: Rect, w: i32, h: i32, anchor: Option<Point>) -> (i32, i32) {
+    let margin = 12;
+    let (raw_x, raw_y) = if let Some(pt) = anchor {
+        let mid_x = (wa.left + wa.right) / 2;
+        let mid_y = (wa.top + wa.bottom) / 2;
+        let rx = if pt.x < mid_x {
+            wa.left + margin
+        } else {
+            wa.right - w - margin
+        };
+        let ry = if pt.y < mid_y {
+            wa.top + margin
+        } else {
+            wa.bottom - h - margin
+        };
+        (rx, ry)
+    } else {
+        (wa.right - w - margin, wa.bottom - h - margin)
+    };
+    let max_x = (wa.right - w).max(wa.left);
+    let max_y = (wa.bottom - h).max(wa.top);
+    (raw_x.clamp(wa.left, max_x), raw_y.clamp(wa.top, max_y))
 }
 
 pub fn compute_osd_rect(wa: Rect, w: i32, h: i32, pos: OsdPosition, v_ind: i32, h_ind: i32) -> (i32, i32) {
@@ -1381,8 +1434,8 @@ impl AppState {
             }
         }
         for i in 0..self.cfg.device_hotkeys.len() {
-            for off in 0..2 {
-                unsafe { UnregisterHotKey(self.tray_hwnd, HK_DEV_BASE + (i as i32) * 2 + off) };
+            for off in 0..4 {
+                unsafe { UnregisterHotKey(self.tray_hwnd, HK_DEV_BASE + (i as i32) * 4 + off) };
             }
         }
     }
@@ -1435,9 +1488,11 @@ impl AppState {
         }
         let dev_hks = self.cfg.device_hotkeys.clone();
         for (i, h) in dev_hks.iter().enumerate() {
-            let base = HK_DEV_BASE + (i as i32) * 2;
+            let base = HK_DEV_BASE + (i as i32) * 4;
             self.register_one_hk(base, &format!("dev[{}].activate", h.label), &h.primary_hotkey);
             self.register_one_hk(base + 1, &format!("dev[{}].mute", h.label), &h.secondary_hotkey);
+            self.register_one_hk(base + 2, &format!("dev[{}].vol_up", h.label), &h.vol_up_hotkey);
+            self.register_one_hk(base + 3, &format!("dev[{}].vol_down", h.label), &h.vol_down_hotkey);
         }
     }
 
@@ -1474,6 +1529,37 @@ impl AppState {
         let ms = (self.cfg.osd_display_sec.clamp(1, 15)) * 1000;
         unsafe {
             apply_dwm_frame(self.osd_hwnd, self.dark_popup);
+            SetWindowPos(self.osd_hwnd, HWND_TOPMOST as *mut c_void, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.osd_hwnd, ptr::null(), 0);
+            KillTimer(self.osd_hwnd, TIMER_OSD_HIDE);
+            SetTimer(self.osd_hwnd, TIMER_OSD_HIDE, ms, ptr::null_mut());
+        }
+    }
+
+    fn show_osd_preview(&mut self, draft: &AppConfig) {
+        let lbl = if draft.language == AppLang::En {
+            "volumey-rs: 65%"
+        } else {
+            "volumey-rs: 65%"
+        };
+        self.osd_text = lbl.to_string();
+        let s = self.dpi_scale(self.osd_hwnd);
+        let sc = |v: i32| ((v as f32) * s).round() as i32;
+        let w = sc(300);
+        let h = sc(46);
+        let wa = monitor_work_area(draft.selected_screen_index);
+        let (x, y) = compute_osd_rect(
+            wa,
+            w,
+            h,
+            draft.osd_position,
+            sc(draft.osd_vertical_indent),
+            sc(draft.osd_horizontal_indent),
+        );
+        let ms = (draft.osd_display_sec.clamp(1, 15)) * 1000;
+        let dark = effective_is_dark(draft.theme_mode);
+        unsafe {
+            apply_dwm_frame(self.osd_hwnd, dark);
             SetWindowPos(self.osd_hwnd, HWND_TOPMOST as *mut c_void, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(self.osd_hwnd, ptr::null(), 0);
             KillTimer(self.osd_hwnd, TIMER_OSD_HIDE);
@@ -1577,6 +1663,26 @@ impl AppState {
                 let loaded = load_config(&ini_path_next_to_exe());
                 self.apply_config(loaded);
             }
+            CMD_WIN_SOUND_SETTINGS => unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    wide("open").as_ptr(),
+                    wide("ms-settings:sound").as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    SW_SHOW,
+                );
+            },
+            CMD_SOUND_CPL => unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    wide("open").as_ptr(),
+                    wide("control.exe").as_ptr(),
+                    wide("mmsys.cpl sounds").as_ptr(),
+                    ptr::null(),
+                    SW_SHOW,
+                );
+            },
             _ => {}
         }
     }
@@ -1699,27 +1805,52 @@ impl AppState {
                 }
             }
             _ if id >= HK_DEV_BASE => {
-                let idx = ((id - HK_DEV_BASE) / 2) as usize;
-                let off = (id - HK_DEV_BASE) % 2;
+                let idx = ((id - HK_DEV_BASE) / 4) as usize;
+                let off = (id - HK_DEV_BASE) % 4;
                 if let Some(h) = self.cfg.device_hotkeys.get(idx).cloned() {
-                    if off == 0 {
-                        match audio::set_default_device(&h.target_key) {
+                    match off {
+                        0 => match audio::set_default_device(&h.target_key) {
                             Ok(()) => {
                                 self.selected_dev_id = Some(h.target_key);
                                 self.refresh_audio(false);
                                 self.show_osd(&h.label);
                             }
                             Err(e) => crate::config::append_log(&format!("[ERROR] dev hotkey set_default_device {}: 0x{e:08X}", h.label)),
+                        },
+                        1 => {
+                            if let Ok(m) = audio::toggle_master_mute(Some(&h.target_key)) {
+                                let txt = if self.cfg.language == AppLang::En {
+                                    if m { "Muted" } else { "Unmuted" }
+                                } else if m {
+                                    "Без звука"
+                                } else {
+                                    "Звук вкл"
+                                };
+                                self.show_osd(&format!("{}: {txt}", h.label));
+                                if self.selected_dev_id.as_deref() == Some(&h.target_key) {
+                                    self.master_muted = m;
+                                    self.update_tray_icon(false);
+                                }
+                            }
                         }
-                    } else if let Ok(m) = audio::toggle_master_mute(Some(&h.target_key)) {
-                        let txt = if self.cfg.language == AppLang::En {
-                            if m { "Muted" } else { "Unmuted" }
-                        } else if m {
-                            "Без звука"
-                        } else {
-                            "Звук вкл"
-                        };
-                        self.show_osd(&format!("{}: {txt}", h.label));
+                        2 => {
+                            if let Ok((v, _)) = audio::step_master_volume(Some(&h.target_key), step, &self.cfg) {
+                                self.show_osd(&format!("{}: {v}%", h.label));
+                                if self.selected_dev_id.as_deref() == Some(&h.target_key) {
+                                    self.master_vol = v;
+                                    self.update_tray_icon(false);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Ok((v, _)) = audio::step_master_volume(Some(&h.target_key), -step, &self.cfg) {
+                                self.show_osd(&format!("{}: {v}%", h.label));
+                                if self.selected_dev_id.as_deref() == Some(&h.target_key) {
+                                    self.master_vol = v;
+                                    self.update_tray_icon(false);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1880,6 +2011,14 @@ fn on_settings_saved(cfg: AppConfig) {
 
 fn on_settings_closed() {}
 
+fn on_preview_osd(draft: AppConfig) {
+    unsafe {
+        if !STATE.is_null() {
+            (*STATE).show_osd_preview(&draft);
+        }
+    }
+}
+
 unsafe fn show_menu_from_state() {
     let built = {
         if STATE.is_null() {
@@ -1913,6 +2052,9 @@ unsafe fn show_menu_from_state() {
             dev_ids.push(d.id.clone());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_WIN_SOUND_SETTINGS, wide(t("Параметры звука Windows", "Windows Sound Settings")).as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_SOUND_CPL, wide(t("Звук (Панель управления)", "Sound Control Panel")).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_SETTINGS, wide(t("Настройки...", "Settings...")).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_EDIT_INI, wide(t("Редактировать INI", "Edit INI")).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_RELOAD_INI, wide(t("Перезагрузить INI", "Reload INI")).as_ptr());
@@ -1944,11 +2086,11 @@ unsafe fn show_menu_from_state() {
             st.hide_popup();
             st.cfg.clone()
         };
-        settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+        settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed, on_preview_osd);
         return;
     }
     if cmd == CMD_OPEN_MIXER {
-        toggle_popup_from_state();
+        toggle_popup_from_state(false);
         return;
     }
     if cmd == CMD_EXIT {
@@ -1960,7 +2102,46 @@ unsafe fn show_menu_from_state() {
     st.handle_menu_cmd(cmd, &dev_ids);
 }
 
-unsafe fn toggle_popup_from_state() {
+unsafe fn open_popup_from_state(from_tray_click: bool) {
+    if STATE.is_null() {
+        return;
+    }
+    let (hwnd, x, y, w, h, z, dark_popup) = {
+        let st = &mut *STATE;
+        st.refresh_audio(true);
+        let (w, h) = st.popup_layout_dims();
+        let (x, y) = if st.cfg.remember_last_position {
+            let wa = monitor_work_area(st.cfg.selected_screen_index);
+            match (st.cfg.window_left, st.cfg.window_top) {
+                (Some(lx), Some(ly)) => (
+                    lx.clamp(wa.left, (wa.right - w).max(wa.left)),
+                    ly.clamp(wa.top, (wa.bottom - h).max(wa.top)),
+                ),
+                _ => compute_popup_pos(wa, w, h, None),
+            }
+        } else if from_tray_click {
+            if let Some((wa, pt)) = monitor_work_area_for_cursor() {
+                compute_popup_pos(wa, w, h, Some(pt))
+            } else {
+                let wa = monitor_work_area(st.cfg.selected_screen_index);
+                compute_popup_pos(wa, w, h, None)
+            }
+        } else {
+            let wa = monitor_work_area(st.cfg.selected_screen_index);
+            compute_popup_pos(wa, w, h, None)
+        };
+        st.scroll_y = 0;
+        let z = if st.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        (st.popup_hwnd, x, y, w, h, z, st.dark_popup)
+    };
+    apply_dwm_frame(hwnd, dark_popup);
+    SetWindowPos(hwnd, z as *mut c_void, x, y, w, h, SWP_SHOWWINDOW);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+unsafe fn toggle_popup_from_state(from_tray_click: bool) {
     let cfg_opt = {
         if STATE.is_null() {
             return;
@@ -1997,28 +2178,7 @@ unsafe fn toggle_popup_from_state() {
     if too_soon {
         return;
     }
-    let (x, y, w, h, z, dark_popup) = {
-        let st = &mut *STATE;
-        st.refresh_audio(true);
-        let (w, h) = st.popup_layout_dims();
-        let wa = monitor_work_area(st.cfg.selected_screen_index);
-        let (x, y) = if st.cfg.remember_last_position {
-            match (st.cfg.window_left, st.cfg.window_top) {
-                (Some(lx), Some(ly)) => (lx.clamp(wa.left, (wa.right - w).max(wa.left)), ly.clamp(wa.top, (wa.bottom - h).max(wa.top))),
-                _ => (wa.right - w - 12, wa.bottom - h - 12),
-            }
-        } else {
-            (wa.right - w - 12, wa.bottom - h - 12)
-        };
-        st.scroll_y = 0;
-        let z = if st.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        (x, y, w, h, z, st.dark_popup)
-    };
-    apply_dwm_frame(hwnd, dark_popup);
-    SetWindowPos(hwnd, z as *mut c_void, x, y, w, h, SWP_SHOWWINDOW);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    InvalidateRect(hwnd, ptr::null(), 0);
+    open_popup_from_state(from_tray_click);
 }
 
 unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
@@ -2057,10 +2217,19 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             }
             0
         }
+        WM_SHOW_MIXER => {
+            let vis = IsWindowVisible((*STATE).popup_hwnd) != 0;
+            if vis {
+                SetForegroundWindow((*STATE).popup_hwnd);
+            } else {
+                open_popup_from_state(false);
+            }
+            0
+        }
         WM_TRAY => {
             let ev = (l as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                toggle_popup_from_state();
+                toggle_popup_from_state(true);
             } else if ev == WM_MBUTTONUP {
                 let st = &mut *STATE;
                 let dev_ref = st.selected_dev_id.as_deref();
@@ -2092,9 +2261,9 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                     st.hide_popup();
                     st.cfg.clone()
                 };
-                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed, on_preview_osd);
             } else if cmd == CMD_OPEN_MIXER {
-                toggle_popup_from_state();
+                toggle_popup_from_state(false);
             } else if cmd == CMD_EXIT {
                 settings_ui::close_settings_if_open();
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -2108,7 +2277,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
         WM_HOTKEY => {
             let id = w as i32;
             if id == HK_OPEN_MIXER {
-                toggle_popup_from_state();
+                toggle_popup_from_state(false);
             } else {
                 let st = &mut *STATE;
                 st.handle_hotkey(id);
@@ -2138,6 +2307,9 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                             st.master_vol = def.volume;
                             st.master_muted = def.muted;
                             st.update_tray_icon(false);
+                        } else if st.drag.is_none() {
+                            st.refresh_audio(false);
+                            InvalidateRect(st.popup_hwnd, ptr::null(), 0);
                         }
                         if st.cfg.osd_react_all
                             && prev_exists
@@ -2347,7 +2519,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             if let Some(cfg_clone) = open_settings_cfg {
                 ReleaseCapture();
                 ShowWindow(hwnd, SW_HIDE);
-                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed);
+                settings_ui::open_settings(cfg_clone, on_settings_saved, on_settings_closed, on_preview_osd);
             } else if need_capture {
                 SetCapture(hwnd);
             }
@@ -2509,7 +2681,7 @@ unsafe extern "system" fn osd_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l:
     }
 }
 
-pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>) -> i32 {
+pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i32 {
     set_dpi_aware();
     if let Err(e) = audio::init_com() {
         crate::config::append_log(&format!("[ERROR] COM init failed 0x{e:08X}"));
@@ -2634,6 +2806,8 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>) -> i32 {
 
         if let Some(ms) = smoke_ms {
             SetTimer(tray_hwnd, TIMER_SMOKE_EXIT, ms.max(50), ptr::null_mut());
+        } else if open_on_start {
+            PostMessageW(tray_hwnd, WM_SHOW_MIXER, 0, 0);
         }
 
         let mut msg: Msg = std::mem::zeroed();
@@ -2683,5 +2857,15 @@ mod tests {
             let frame = extract_ico_frame(ico).expect("valid ico frame");
             assert!(frame.len() > 8 && &frame[..8] == png_sig);
         }
+    }
+
+    #[test]
+    fn compute_popup_pos_adapts_to_all_taskbar_edges() {
+        let wa = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 1850, y: 1020 })), (1508, 728));
+        assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 1850, y: 20 })), (1508, 12));
+        assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 30, y: 1020 })), (12, 728));
+        assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 30, y: 20 })), (12, 12));
+        assert_eq!(compute_popup_pos(wa, 400, 300, None), (1508, 728));
     }
 }

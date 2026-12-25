@@ -13,6 +13,7 @@ use std::ptr;
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+const WM_SHOW_MIXER: u32 = 0x8002;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -22,6 +23,12 @@ extern "system" {
     fn AttachConsole(pid: u32) -> i32;
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn GetFileType(h: *mut c_void) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn FindWindowW(cls: *const u16, title: *const u16) -> *mut c_void;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
 }
 
 fn ensure_stdout_attached() {
@@ -46,7 +53,16 @@ fn safe_err(s: &str) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut start_minimized = false;
+    let mut args = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        if a.eq_ignore_ascii_case("-minimized") || a.eq_ignore_ascii_case("--minimized") {
+            start_minimized = true;
+        } else {
+            args.push(a);
+        }
+    }
     if !args.is_empty() {
         ensure_stdout_attached();
         match args[0].as_str() {
@@ -147,7 +163,7 @@ fn main() {
             "--smoke-ms" => {
                 let ms: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(250);
                 let cfg = config::load_config(&config::ini_path_next_to_exe());
-                let code = ui::run_tray(cfg, Some(ms));
+                let code = ui::run_tray(cfg, Some(ms), false);
                 std::process::exit(code);
             }
             other => {
@@ -164,14 +180,29 @@ fn main() {
         .collect();
     let h_mutex = unsafe { CreateMutexW(ptr::null_mut(), 1, mutex_name.as_ptr()) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if !start_minimized {
+            let cls: Vec<u16> = "VolumeyRSTrayClass"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let existing = unsafe { FindWindowW(cls.as_ptr(), ptr::null()) };
+            if !existing.is_null() {
+                unsafe { PostMessageW(existing, WM_SHOW_MIXER, 0, 0) };
+            }
+        }
         if !h_mutex.is_null() {
             unsafe { CloseHandle(h_mutex) };
         }
         return;
     }
 
-    let cfg = config::load_config(&config::ini_path_next_to_exe());
-    let code = ui::run_tray(cfg, None);
+    let ini_path = config::ini_path_next_to_exe();
+    let is_first_run = !ini_path.is_file();
+    let cfg = config::load_config(&ini_path);
+    if is_first_run {
+        let _ = config::save_config(&ini_path, &cfg);
+    }
+    let code = ui::run_tray(cfg, None, is_first_run && !start_minimized);
     if !h_mutex.is_null() {
         unsafe { CloseHandle(h_mutex) };
     }

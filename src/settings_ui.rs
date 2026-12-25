@@ -227,6 +227,8 @@ enum HotkeySlot {
     AppMute(usize),
     DevActivate(usize),
     DevMute(usize),
+    DevUp(usize),
+    DevDown(usize),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -245,6 +247,9 @@ enum HitAction {
     ClearHotkey(HotkeySlot),
     FocusText(TextField),
     ToggleCycleDevice(usize),
+    MoveCycleDevice(usize, i32),
+    PreviewOsd,
+    ResetDefaults,
     AddRunningAppHotkey,
     RemoveAppHotkey(usize),
     AddDeviceHotkeyPicker,
@@ -321,6 +326,7 @@ struct SettingsState {
     max_scroll: i32,
     on_save: fn(AppConfig),
     on_close: fn(),
+    on_preview_osd: fn(AppConfig),
 }
 
 static mut SETTINGS: *mut SettingsState = ptr::null_mut();
@@ -330,6 +336,7 @@ pub fn open_settings(
     cfg: AppConfig,
     on_save: fn(AppConfig),
     on_close: fn(),
+    on_preview_osd: fn(AppConfig),
 ) {
     unsafe {
         if !SETTINGS.is_null() {
@@ -420,6 +427,7 @@ pub fn open_settings(
             max_scroll: 0,
             on_save,
             on_close,
+            on_preview_osd,
         }));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -459,6 +467,8 @@ impl SettingsState {
             HotkeySlot::AppMute(i) => self.draft.app_hotkeys.get(*i).map(|h| h.mute_hotkey.as_str()).unwrap_or(""),
             HotkeySlot::DevActivate(i) => self.draft.device_hotkeys.get(*i).map(|h| h.primary_hotkey.as_str()).unwrap_or(""),
             HotkeySlot::DevMute(i) => self.draft.device_hotkeys.get(*i).map(|h| h.secondary_hotkey.as_str()).unwrap_or(""),
+            HotkeySlot::DevUp(i) => self.draft.device_hotkeys.get(*i).map(|h| h.vol_up_hotkey.as_str()).unwrap_or(""),
+            HotkeySlot::DevDown(i) => self.draft.device_hotkeys.get(*i).map(|h| h.vol_down_hotkey.as_str()).unwrap_or(""),
         }
     }
 
@@ -495,6 +505,16 @@ impl SettingsState {
             HotkeySlot::DevMute(i) => {
                 if let Some(h) = self.draft.device_hotkeys.get_mut(i) {
                     h.secondary_hotkey = val;
+                }
+            }
+            HotkeySlot::DevUp(i) => {
+                if let Some(h) = self.draft.device_hotkeys.get_mut(i) {
+                    h.vol_up_hotkey = val;
+                }
+            }
+            HotkeySlot::DevDown(i) => {
+                if let Some(h) = self.draft.device_hotkeys.get_mut(i) {
+                    h.vol_down_hotkey = val;
                 }
             }
         }
@@ -578,6 +598,24 @@ impl SettingsState {
                         });
                     }
                 }
+            }
+            HitAction::MoveCycleDevice(pos, delta) => {
+                let len = self.draft.cycle_devices.len() as i32;
+                let dst = pos as i32 + delta;
+                if pos < self.draft.cycle_devices.len() && dst >= 0 && dst < len {
+                    self.draft.cycle_devices.swap(pos, dst as usize);
+                }
+            }
+            HitAction::PreviewOsd => {
+                let snap = self.draft.clone();
+                (self.on_preview_osd)(snap);
+                return None;
+            }
+            HitAction::ResetDefaults => {
+                self.draft = AppConfig::default();
+                self.recording = None;
+                self.focused_text = None;
+                apply_dwm_frame(self.hwnd, effective_is_dark(self.draft.theme_mode));
             }
             HitAction::AddRunningAppHotkey => {
                 return Some(PostAction::PickAppToAdd);
@@ -1051,6 +1089,39 @@ impl SettingsState {
                             Self::draw_text(mem_dc, "x", del_rc, pal.danger.colorref(), DT_CENTER);
                         }
                         y += row_h;
+                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                            Self::draw_text(mem_dc, tr("  Громкость +/-", "  Volume +/-"), Rect { left: lx, top: y, right: lx + sc(160), bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                            let mut bx = lx + sc(168);
+                            for (slot, hint) in [
+                                (HotkeySlot::DevUp(i), "+"),
+                                (HotkeySlot::DevDown(i), "-"),
+                            ] {
+                                let brc = Rect { left: bx, top: y + sc(5), right: bx + sc(128), bottom: y + row_h - sc(5) };
+                                let crc = Rect { left: bx + sc(130), top: y + sc(5), right: bx + sc(148), bottom: y + row_h - sc(5) };
+                                let v = self.get_slot_str(&slot);
+                                let disp = if self.recording.as_ref() == Some(&slot) { "...".to_string() } else if v.is_empty() { hint.to_string() } else { v.to_string() };
+                                let active = self.recording.as_ref() == Some(&slot);
+                                let b_idx = self.hits.len();
+                                self.hits.push(Hit { rc: brc, action: HitAction::CaptureHotkey(slot.clone()) });
+                                let c_idx = self.hits.len();
+                                self.hits.push(Hit { rc: crc, action: HitAction::ClearHotkey(slot) });
+                                let b_hov = hover_idx == Some(b_idx);
+                                let c_hov = hover_idx == Some(c_idx);
+                                if let Some(ref g) = gp {
+                                    let bg = if active { pal.accent_soft.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                    g.fill_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                                    g.fill_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                    if c_hov {
+                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                    }
+                                }
+                                Self::draw_text(mem_dc, &disp, brc, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
+                                Self::draw_text(mem_dc, "x", crc, pal.danger.colorref(), DT_CENTER);
+                                bx += sc(156);
+                            }
+                        }
+                        y += row_h;
                     }
                 }
                 SettingsTab::Osd => {
@@ -1071,6 +1142,22 @@ impl SettingsState {
                     draw_stepper(&mut self.hits, y, tr("Время показа (с)", "Display time (s)"), &format!("{}s", self.draft.osd_display_sec), StepId::OsdSec);
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Реагировать на все изменения громкости", "React to all volume changes"), self.draft.osd_react_all, ToggleId::OsdReactAll);
+                    y += row_h + sc(10);
+                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        let prc = Rect { left: lx, top: y + sc(2), right: lx + sc(210), bottom: y + row_h - sc(2) };
+                        let p_idx = self.hits.len();
+                        self.hits.push(Hit { rc: prc, action: HitAction::PreviewOsd });
+                        let p_hov = hover_idx == Some(p_idx);
+                        let p_prs = pressed_idx == Some(p_idx);
+                        if let Some(ref g) = gp {
+                            let bg = if p_prs { pal.header_btn_pressed.argb(255) } else if p_hov { pal.card_selected_hover.argb(255) } else { pal.accent_soft.argb(255) };
+                            g.fill_round_rect(prc.left as f32, prc.top as f32, (prc.right - prc.left) as f32, (prc.bottom - prc.top) as f32, sc(6) as f32, bg);
+                            g.stroke_round_rect(prc.left as f32, prc.top as f32, (prc.right - prc.left) as f32, (prc.bottom - prc.top) as f32, sc(6) as f32, if p_hov || p_prs { 1.3 } else { 1.0 }, pal.accent.argb(255));
+                        }
+                        SelectObject(mem_dc, f_bold);
+                        Self::draw_text(mem_dc, tr("Показать пример OSD", "Preview OSD"), prc, pal.accent.colorref(), DT_CENTER);
+                        SelectObject(mem_dc, f_body);
+                    }
                 }
                 SettingsTab::DevicesAndLimits => {
                     draw_toggle(&mut self.hits, y, tr("Ограничение максимальной громкости", "Enable volume limit"), self.draft.volume_limit_enabled, ToggleId::VolumeLimitOn);
@@ -1087,9 +1174,57 @@ impl SettingsState {
                     Self::draw_text(mem_dc, tr("Устройства в цикле переключения:", "Devices in cycle list:"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
                     SelectObject(mem_dc, f_body);
                     y += row_h;
-                    for (idx, dev) in self.devices.iter().enumerate() {
+                    // Render checked cycle devices first in exact cycle order with ^ / v reorder buttons.
+                    let cycle_len = self.draft.cycle_devices.len();
+                    for cpos in 0..cycle_len {
                         if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
-                            let checked = self.draft.cycle_devices.iter().any(|e| e.id == dev.id);
+                            let entry_id = self.draft.cycle_devices[cpos].id.clone();
+                            let entry_name = self.devices.iter().find(|d| d.id == entry_id).map(|d| d.name.clone()).unwrap_or_else(|| self.draft.cycle_devices[cpos].name.clone());
+                            let dev_idx_opt = self.devices.iter().position(|d| d.id == entry_id);
+                            let row_rc = Rect { left: lx, top: y, right: rx - sc(68), bottom: y + row_h };
+                            let r_idx = self.hits.len();
+                            if let Some(didx) = dev_idx_opt {
+                                self.hits.push(Hit { rc: row_rc, action: HitAction::ToggleCycleDevice(didx) });
+                            }
+                            let up_rc = Rect { left: rx - sc(60), top: y + sc(5), right: rx - sc(32), bottom: y + row_h - sc(5) };
+                            let dn_rc = Rect { left: rx - sc(28), top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
+                            let up_idx = self.hits.len();
+                            if cpos > 0 {
+                                self.hits.push(Hit { rc: up_rc, action: HitAction::MoveCycleDevice(cpos, -1) });
+                            }
+                            let dn_idx = self.hits.len();
+                            if cpos + 1 < cycle_len {
+                                self.hits.push(Hit { rc: dn_rc, action: HitAction::MoveCycleDevice(cpos, 1) });
+                            }
+                            let r_hov = dev_idx_opt.is_some() && hover_idx == Some(r_idx);
+                            let r_prs = dev_idx_opt.is_some() && pressed_idx == Some(r_idx);
+                            if (r_hov || r_prs) && gp.is_some() {
+                                let g = gp.as_ref().unwrap();
+                                g.fill_round_rect((lx - sc(6)) as f32, (y + sc(2)) as f32, (rx - lx + sc(12)) as f32, (row_h - sc(4)) as f32, sc(6) as f32, if r_prs { pal.header_btn_pressed.argb(255) } else { pal.card_hover.argb(255) });
+                                g.stroke_round_rect((lx - sc(6)) as f32, (y + sc(2)) as f32, (rx - lx + sc(12)) as f32, (row_h - sc(4)) as f32, sc(6) as f32, 1.0, if r_prs { pal.accent.argb(255) } else { pal.border_hover.argb(255) });
+                            }
+                            let box_rc = Rect { left: lx, top: y + sc(7), right: lx + sc(18), bottom: y + sc(25) };
+                            if let Some(ref g) = gp {
+                                g.fill_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, pal.accent.argb(255));
+                                let u_hov = cpos > 0 && hover_idx == Some(up_idx);
+                                let d_hov = cpos + 1 < cycle_len && hover_idx == Some(dn_idx);
+                                g.fill_round_rect(up_rc.left as f32, up_rc.top as f32, sc(28) as f32, (up_rc.bottom - up_rc.top) as f32, sc(5) as f32, if u_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) });
+                                g.stroke_round_rect(up_rc.left as f32, up_rc.top as f32, sc(28) as f32, (up_rc.bottom - up_rc.top) as f32, sc(5) as f32, 1.0, if u_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                                g.fill_round_rect(dn_rc.left as f32, dn_rc.top as f32, sc(28) as f32, (dn_rc.bottom - dn_rc.top) as f32, sc(5) as f32, if d_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) });
+                                g.stroke_round_rect(dn_rc.left as f32, dn_rc.top as f32, sc(28) as f32, (dn_rc.bottom - dn_rc.top) as f32, sc(5) as f32, 1.0, if d_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                            }
+                            Self::draw_text(mem_dc, "v", box_rc, pal.text_on_accent.colorref(), DT_CENTER);
+                            Self::draw_text(mem_dc, "^", up_rc, if cpos > 0 { pal.text.colorref() } else { pal.text_dim.colorref() }, DT_CENTER);
+                            Self::draw_text(mem_dc, "v", dn_rc, if cpos + 1 < cycle_len { pal.text.colorref() } else { pal.text_dim.colorref() }, DT_CENTER);
+                            Self::draw_text(mem_dc, &format!("{}. {}", cpos + 1, entry_name), Rect { left: lx + sc(28), top: y, right: rx - sc(68), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                        }
+                        y += row_h;
+                    }
+                    for (idx, dev) in self.devices.iter().enumerate() {
+                        if self.draft.cycle_devices.iter().any(|e| e.id == dev.id) {
+                            continue;
+                        }
+                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
                             let row_rc = Rect { left: lx, top: y, right: rx, bottom: y + row_h };
                             let r_idx = self.hits.len();
                             self.hits.push(Hit { rc: row_rc, action: HitAction::ToggleCycleDevice(idx) });
@@ -1102,14 +1237,9 @@ impl SettingsState {
                             }
                             let box_rc = Rect { left: lx, top: y + sc(7), right: lx + sc(18), bottom: y + sc(25) };
                             if let Some(ref g) = gp {
-                                let bg = if checked { pal.accent.argb(255) } else if r_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                let bg = if r_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
                                 g.fill_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, bg);
-                                if !checked {
-                                    g.stroke_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, 1.1, if r_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
-                                }
-                            }
-                            if checked {
-                                Self::draw_text(mem_dc, "v", box_rc, pal.text_on_accent.colorref(), DT_CENTER);
+                                g.stroke_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, 1.1, if r_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                             }
                             Self::draw_text(mem_dc, &dev.name, Rect { left: lx + sc(28), top: y, right: rx, bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
                         }
@@ -1123,15 +1253,25 @@ impl SettingsState {
                 self.scroll_y = self.max_scroll;
             }
 
-            // Bottom Save / Cancel bar
+            // Bottom Reset / Cancel / Save bar
             SelectObject(mem_dc, f_bold);
+            let reset_rc = Rect { left: sc(20), top: h - sc(48), right: sc(130), bottom: h - sc(14) };
             let cancel_rc = Rect { left: w - sc(248), top: h - sc(48), right: w - sc(140), bottom: h - sc(14) };
             let save_rc = Rect { left: w - sc(130), top: h - sc(48), right: w - sc(20), bottom: h - sc(14) };
+            let reset_idx = self.hits.len();
+            self.hits.push(Hit { rc: reset_rc, action: HitAction::ResetDefaults });
             let cancel_idx = self.hits.len();
             self.hits.push(Hit { rc: cancel_rc, action: HitAction::Cancel });
             let save_idx = self.hits.len();
             self.hits.push(Hit { rc: save_rc, action: HitAction::SaveAndApply });
             if let Some(ref g) = gp {
+                let r_hov = hover_idx == Some(reset_idx);
+                let r_prs = pressed_idx == Some(reset_idx);
+                let rbg = if r_prs { pal.danger_hover.argb(255) } else if r_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) };
+                g.fill_round_rect(reset_rc.left as f32, reset_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, rbg);
+                if r_hov || r_prs {
+                    g.stroke_round_rect(reset_rc.left as f32, reset_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, 1.2, pal.danger.argb(255));
+                }
                 let c_hov = hover_idx == Some(cancel_idx);
                 let c_prs = pressed_idx == Some(cancel_idx);
                 let cbg = if c_prs { pal.header_btn_pressed.argb(255) } else if c_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
@@ -1142,6 +1282,7 @@ impl SettingsState {
                 let sbg = if s_prs { pal.border_selected.argb(220) } else if s_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) };
                 g.fill_round_rect(save_rc.left as f32, save_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, sbg);
             }
+            Self::draw_text(mem_dc, tr("Сбросить", "Reset"), reset_rc, pal.danger.colorref(), DT_CENTER);
             Self::draw_text(mem_dc, tr("Отмена", "Cancel"), cancel_rc, pal.text.colorref(), DT_CENTER);
             Self::draw_text(mem_dc, tr("Сохранить", "Save"), save_rc, pal.text_on_accent.colorref(), DT_CENTER);
 
@@ -1313,6 +1454,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                                 primary_hotkey: String::new(),
                                                 secondary_hotkey: String::new(),
                                                 mute_hotkey: String::new(),
+                                                vol_up_hotkey: String::new(),
+                                                vol_down_hotkey: String::new(),
                                             });
                                             InvalidateRect(hwnd, ptr::null(), 0);
                                         }
@@ -1352,6 +1495,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                                 primary_hotkey: String::new(),
                                                 secondary_hotkey: String::new(),
                                                 mute_hotkey: String::new(),
+                                                vol_up_hotkey: String::new(),
+                                                vol_down_hotkey: String::new(),
                                             });
                                             InvalidateRect(hwnd, ptr::null(), 0);
                                         }
