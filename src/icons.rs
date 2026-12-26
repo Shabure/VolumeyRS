@@ -1,6 +1,7 @@
 use crate::gdiplus::GpCanvas;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 
 const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x0010;
@@ -261,7 +262,7 @@ pub fn load_device_hicon(
             let mut big: *mut c_void = ptr::null_mut();
             let mut sm: *mut c_void = ptr::null_mut();
             let got = unsafe { ExtractIconExW(wp.as_ptr(), 0, &mut big, &mut sm, 1) };
-            if got == 0 {
+            if got == 0 || got == u32::MAX {
                 return ptr::null_mut();
             }
             if sz <= 20 && !sm.is_null() {
@@ -284,7 +285,7 @@ pub fn load_device_hicon(
             let mut big: *mut c_void = ptr::null_mut();
             let mut sm: *mut c_void = ptr::null_mut();
             let got = unsafe { ExtractIconExW(wp.as_ptr(), idx, &mut big, &mut sm, 1) };
-            if got == 0 {
+            if got == 0 || got == u32::MAX {
                 return ptr::null_mut();
             }
             if sz <= 20 && !sm.is_null() {
@@ -302,6 +303,12 @@ pub fn load_device_hicon(
             }
         }
     }
+}
+
+pub(crate) fn monochrome_mask_byte_len(size: i32) -> usize {
+    let s = size.max(1) as usize;
+    let row_bytes = ((s + 15) / 16) * 2;
+    row_bytes * s
 }
 
 pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_void {
@@ -342,6 +349,10 @@ pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_v
         px.fill(0);
 
         let dc = CreateCompatibleDC(ptr::null_mut());
+        if dc.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
         let old_bm = SelectObject(dc, hbm_color);
         let _ = DrawIconEx(dc, 0, 0, base_icon, size, size, 0, ptr::null_mut(), DI_NORMAL);
         let _ = GdiFlush();
@@ -363,7 +374,7 @@ pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_v
         SelectObject(dc, old_bm);
         DeleteDC(dc);
 
-        let mask_bytes = vec![0u8; ((size * size + 7) / 8) as usize];
+        let mask_bytes = vec![0u8; monochrome_mask_byte_len(size)];
         let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr() as *const c_void);
         if hbm_mask.is_null() {
             DeleteObject(hbm_color);
@@ -385,15 +396,20 @@ pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_v
 
 pub fn pick_ico_file_dialog(owner_hwnd: *mut c_void, is_en: bool) -> Option<String> {
     type FnGetOpenFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
-    let h_mod = unsafe { LoadLibraryW(wide_null("comdlg32.dll").as_ptr()) };
-    if h_mod.is_null() {
-        return None;
-    }
-    let fn_ptr = unsafe { GetProcAddress(h_mod, b"GetOpenFileNameW\0".as_ptr()) };
-    if fn_ptr.is_null() {
-        return None;
-    }
-    let get_open: FnGetOpenFileNameW = unsafe { std::mem::transmute(fn_ptr) };
+    static GET_OPEN_FN: OnceLock<Option<usize>> = OnceLock::new();
+    let fn_addr = *GET_OPEN_FN.get_or_init(|| unsafe {
+        let h_mod = LoadLibraryW(wide_null("comdlg32.dll").as_ptr());
+        if h_mod.is_null() {
+            return None;
+        }
+        let fn_ptr = GetProcAddress(h_mod, b"GetOpenFileNameW\0".as_ptr());
+        if fn_ptr.is_null() {
+            None
+        } else {
+            Some(fn_ptr as usize)
+        }
+    });
+    let get_open: FnGetOpenFileNameW = unsafe { std::mem::transmute(fn_addr?) };
 
     let filter: Vec<u16> = if is_en {
         "Icons (*.ico)\0*.ico\0All files (*.*)\0*.*\0\0"
@@ -504,6 +520,16 @@ mod tests {
             }
             unsafe { DestroyIcon(h) };
         }
+    }
+
+    #[test]
+    fn monochrome_mask_is_word_aligned_for_all_dpi_sizes() {
+        assert_eq!(monochrome_mask_byte_len(16), 32);
+        assert_eq!(monochrome_mask_byte_len(20), 80);
+        assert_eq!(monochrome_mask_byte_len(24), 96);
+        assert_eq!(monochrome_mask_byte_len(28), 112);
+        assert_eq!(monochrome_mask_byte_len(32), 128);
+        assert_eq!(monochrome_mask_byte_len(48), 288);
     }
 
     #[test]

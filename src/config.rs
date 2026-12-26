@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MOD_ALT: u32 = 0x0001;
@@ -24,6 +24,14 @@ const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[link(name = "kernel32")]
 extern "system" {
     fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -155,6 +163,34 @@ pub struct EntityHotkey {
     pub vol_down_hotkey: String, // device volume down hotkey
 }
 
+pub const MIN_VOLUME_STEP: u32 = 1;
+pub const MAX_VOLUME_STEP: u32 = 100;
+pub const MIN_VOLUME_LIMIT: u32 = 0;
+pub const MAX_VOLUME_LIMIT: u32 = 100;
+pub const MIN_AGC_DB: i32 = -96;
+pub const MAX_AGC_DB: i32 = 0;
+pub const MIN_AGC_GAIN_DB: u32 = 0;
+/// Intentional unlimited click-to-type cap (96 dB) per user request (see ADR-01);
+/// runtime WASAPI ISimpleAudioVolume attenuation and loopback compensation enforce
+/// the physical safety floor `agc::MIN_ATTEN_FACTOR = 0.01` (-40 dB) to prevent float32
+/// quantization collapse and 100x+ noise-floor amplification.
+pub const MAX_AGC_GAIN_DB: u32 = 96;
+/// Physical WASAPI attenuation ceiling matching `agc::MAX_PHYSICAL_CUT_DB` / `MIN_ATTEN_FACTOR = 0.01` (-40 dB).
+pub const MAX_AGC_CUT_DB: u32 = 40;
+pub const MIN_AGC_TIME_MS: u32 = 1;
+pub const MAX_AGC_TIME_MS: u32 = 60_000;
+pub const MIN_AGC_HOLD_MS: u32 = 0;
+pub const MAX_AGC_HOLD_MS: u32 = 60_000;
+pub const MIN_WIN_WIDTH: i32 = 280;
+pub const MAX_WIN_WIDTH: i32 = 7680;
+pub const MIN_WIN_HEIGHT: i32 = 180;
+pub const MAX_WIN_HEIGHT: i32 = 4320;
+pub const MAX_SCREEN_INDEX: usize = 63;
+pub const MAX_OSD_INDENT: i32 = 7680;
+pub const MIN_OSD_SEC: u32 = 1;
+pub const MAX_OSD_SEC: u32 = 3600;
+pub const CURRENT_AGC_SCHEMA: u32 = 2;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub theme_mode: ThemeMode,
@@ -166,9 +202,15 @@ pub struct AppConfig {
     pub sync_app_volume: bool,
     pub prevent_balance_reset: bool,
     pub music_app_name: String,
+    pub agc_schema: u32,
     pub agc_target_db: i32,
     pub agc_max_boost_db: u32,
     pub agc_max_cut_db: u32,
+    pub agc_attack_ms: u32,
+    pub agc_release_ms: u32,
+    pub agc_gate_db: i32,
+    pub agc_hold_ms: u32,
+    pub agc_return_ms: u32,
     pub agc_toggle_hotkey: String,
     pub popup_enabled: bool,
     pub always_on_top: bool,
@@ -243,9 +285,15 @@ impl Default for AppConfig {
             sync_app_volume: false,
             prevent_balance_reset: true,
             music_app_name: String::new(),
-            agc_target_db: -14,
-            agc_max_boost_db: 12,
-            agc_max_cut_db: 18,
+            agc_schema: CURRENT_AGC_SCHEMA,
+            agc_target_db: -16,
+            agc_max_boost_db: 0,
+            agc_max_cut_db: 24,
+            agc_attack_ms: 40,
+            agc_release_ms: 600,
+            agc_gate_db: -50,
+            agc_hold_ms: 350,
+            agc_return_ms: 1000,
             agc_toggle_hotkey: String::new(),
             popup_enabled: true,
             always_on_top: true,
@@ -573,6 +621,7 @@ pub fn parse_ini(content: &str) -> AppConfig {
     let mut indexed_dev_icons: Vec<(usize, (String, String))> = Vec::new();
     let mut indexed_app_hks: Vec<(usize, EntityHotkey)> = Vec::new();
     let mut indexed_dev_hks: Vec<(usize, EntityHotkey)> = Vec::new();
+    let mut saw_agc_schema = false;
 
     for raw_line in content.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
@@ -589,7 +638,7 @@ pub fn parse_ini(content: &str) -> AppConfig {
             "language" => cfg.language = AppLang::parse(val),
             "volume_step" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.volume_step = v.clamp(1, 20);
+                    cfg.volume_step = v.clamp(MIN_VOLUME_STEP, MAX_VOLUME_STEP);
                 }
             }
             "system_sounds_name" => cfg.system_sounds_name = val.to_string(),
@@ -598,7 +647,7 @@ pub fn parse_ini(content: &str) -> AppConfig {
             }
             "volume_limit" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.volume_limit = v.clamp(10, 100);
+                    cfg.volume_limit = v.clamp(MIN_VOLUME_LIMIT, MAX_VOLUME_LIMIT);
                 }
             }
             "sync_app_volume" => cfg.sync_app_volume = parse_bool(val, cfg.sync_app_volume),
@@ -606,19 +655,52 @@ pub fn parse_ini(content: &str) -> AppConfig {
                 cfg.prevent_balance_reset = parse_bool(val, cfg.prevent_balance_reset)
             }
             "music_app_name" => cfg.music_app_name = val.to_string(),
+            "agc_schema" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_schema = v;
+                    saw_agc_schema = true;
+                }
+            }
             "agc_target_db" => {
                 if let Ok(v) = val.parse::<i32>() {
-                    cfg.agc_target_db = v.clamp(-24, -6);
+                    let neg = if v > 0 { -v } else { v };
+                    cfg.agc_target_db = neg.clamp(MIN_AGC_DB, MAX_AGC_DB);
                 }
             }
             "agc_max_boost_db" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.agc_max_boost_db = v.clamp(0, 18);
+                    cfg.agc_max_boost_db = v.clamp(MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB);
                 }
             }
             "agc_max_cut_db" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.agc_max_cut_db = v.clamp(0, 24);
+                    cfg.agc_max_cut_db = v.clamp(MIN_AGC_GAIN_DB, MAX_AGC_CUT_DB);
+                }
+            }
+            "agc_attack_ms" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_attack_ms = v.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS);
+                }
+            }
+            "agc_release_ms" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_release_ms = v.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS);
+                }
+            }
+            "agc_gate_db" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    let neg = if v > 0 { -v } else { v };
+                    cfg.agc_gate_db = neg.clamp(MIN_AGC_DB, MAX_AGC_DB);
+                }
+            }
+            "agc_hold_ms" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_hold_ms = v.clamp(MIN_AGC_HOLD_MS, MAX_AGC_HOLD_MS);
+                }
+            }
+            "agc_return_ms" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_return_ms = v.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS);
                 }
             }
             "agc_toggle_hotkey" => cfg.agc_toggle_hotkey = val.to_string(),
@@ -640,7 +722,7 @@ pub fn parse_ini(content: &str) -> AppConfig {
             "window_left" => cfg.window_left = val.parse::<i32>().ok(),
             "window_width" => {
                 if let Ok(w) = val.parse::<i32>() {
-                    cfg.window_width = w.clamp(340, 900);
+                    cfg.window_width = w.clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH);
                 }
             }
             "window_height" => {
@@ -648,29 +730,29 @@ pub fn parse_ini(content: &str) -> AppConfig {
                 if low.is_empty() || low == "auto" || low == "0" {
                     cfg.window_height = None;
                 } else if let Ok(h) = val.parse::<i32>() {
-                    cfg.window_height = Some(h.clamp(240, 900));
+                    cfg.window_height = Some(h.clamp(MIN_WIN_HEIGHT, MAX_WIN_HEIGHT));
                 }
             }
             "selected_screen_index" => {
                 if let Ok(idx) = val.parse::<usize>() {
-                    cfg.selected_screen_index = idx;
+                    cfg.selected_screen_index = idx.min(MAX_SCREEN_INDEX);
                 }
             }
             "osd_enabled" => cfg.osd_enabled = parse_bool(val, cfg.osd_enabled),
             "osd_position" => cfg.osd_position = OsdPosition::parse(val),
             "osd_vertical_indent" => {
                 if let Ok(v) = val.parse::<i32>() {
-                    cfg.osd_vertical_indent = v.clamp(0, 400);
+                    cfg.osd_vertical_indent = v.clamp(0, MAX_OSD_INDENT);
                 }
             }
             "osd_horizontal_indent" => {
                 if let Ok(v) = val.parse::<i32>() {
-                    cfg.osd_horizontal_indent = v.clamp(0, 400);
+                    cfg.osd_horizontal_indent = v.clamp(0, MAX_OSD_INDENT);
                 }
             }
             "osd_display_sec" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.osd_display_sec = v.clamp(1, 15);
+                    cfg.osd_display_sec = v.clamp(MIN_OSD_SEC, MAX_OSD_SEC);
                 }
             }
             "osd_react_all" => cfg.osd_react_all = parse_bool(val, cfg.osd_react_all),
@@ -723,6 +805,11 @@ pub fn parse_ini(content: &str) -> AppConfig {
             }
         }
     }
+    // Migrate pre-v1.3 INIs safely so legacy Master-AGC default boost never blasts headphones.
+    if !saw_agc_schema || cfg.agc_schema < CURRENT_AGC_SCHEMA {
+        cfg.agc_max_boost_db = 0;
+        cfg.agc_schema = CURRENT_AGC_SCHEMA;
+    }
     indexed_devices.sort_by_key(|(i, _)| *i);
     cfg.cycle_devices = indexed_devices.into_iter().map(|(_, e)| e).collect();
     indexed_dev_icons.sort_by_key(|(i, _)| *i);
@@ -734,22 +821,32 @@ pub fn parse_ini(content: &str) -> AppConfig {
     cfg
 }
 
+fn sanitize_ini_value(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
 pub fn serialize_ini(cfg: &AppConfig) -> String {
     let mut out = String::new();
     out.push_str("# volumey-rs configuration (UTF-8, edit via Settings UI or Notepad)\n");
     out.push_str(&format!("theme_mode={}\n", cfg.theme_mode.as_str()));
     out.push_str(&format!("language={}\n", cfg.language.as_str()));
-    out.push_str(&format!("volume_step={}\n", cfg.volume_step.clamp(1, 20)));
-    out.push_str(&format!("system_sounds_name={}\n", cfg.system_sounds_name));
+    out.push_str(&format!("volume_step={}\n", cfg.volume_step.clamp(MIN_VOLUME_STEP, MAX_VOLUME_STEP)));
+    out.push_str(&format!("system_sounds_name={}\n", sanitize_ini_value(&cfg.system_sounds_name)));
     out.push_str(&format!("volume_limit_enabled={}\n", cfg.volume_limit_enabled));
-    out.push_str(&format!("volume_limit={}\n", cfg.volume_limit.clamp(10, 100)));
+    out.push_str(&format!("volume_limit={}\n", cfg.volume_limit.clamp(MIN_VOLUME_LIMIT, MAX_VOLUME_LIMIT)));
     out.push_str(&format!("sync_app_volume={}\n", cfg.sync_app_volume));
     out.push_str(&format!("prevent_balance_reset={}\n", cfg.prevent_balance_reset));
-    out.push_str(&format!("music_app_name={}\n", cfg.music_app_name));
-    out.push_str(&format!("agc_target_db={}\n", cfg.agc_target_db.clamp(-24, -6)));
-    out.push_str(&format!("agc_max_boost_db={}\n", cfg.agc_max_boost_db.clamp(0, 18)));
-    out.push_str(&format!("agc_max_cut_db={}\n", cfg.agc_max_cut_db.clamp(0, 24)));
-    out.push_str(&format!("agc_toggle_hotkey={}\n", cfg.agc_toggle_hotkey));
+    out.push_str(&format!("music_app_name={}\n", sanitize_ini_value(&cfg.music_app_name)));
+    out.push_str(&format!("agc_schema={}\n", CURRENT_AGC_SCHEMA));
+    out.push_str(&format!("agc_target_db={}\n", cfg.agc_target_db.clamp(MIN_AGC_DB, MAX_AGC_DB)));
+    out.push_str(&format!("agc_max_boost_db={}\n", cfg.agc_max_boost_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB)));
+    out.push_str(&format!("agc_max_cut_db={}\n", cfg.agc_max_cut_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_CUT_DB)));
+    out.push_str(&format!("agc_attack_ms={}\n", cfg.agc_attack_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
+    out.push_str(&format!("agc_release_ms={}\n", cfg.agc_release_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
+    out.push_str(&format!("agc_gate_db={}\n", cfg.agc_gate_db.clamp(MIN_AGC_DB, MAX_AGC_DB)));
+    out.push_str(&format!("agc_hold_ms={}\n", cfg.agc_hold_ms.clamp(MIN_AGC_HOLD_MS, MAX_AGC_HOLD_MS)));
+    out.push_str(&format!("agc_return_ms={}\n", cfg.agc_return_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
+    out.push_str(&format!("agc_toggle_hotkey={}\n", sanitize_ini_value(&cfg.agc_toggle_hotkey)));
     out.push_str(&format!("popup_enabled={}\n", cfg.popup_enabled));
     out.push_str(&format!("always_on_top={}\n", cfg.always_on_top));
     out.push_str(&format!("device_view_at_bottom={}\n", cfg.device_view_at_bottom));
@@ -765,25 +862,25 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     if let Some(l) = cfg.window_left {
         out.push_str(&format!("window_left={l}\n"));
     }
-    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(340, 900)));
+    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH)));
     if let Some(h) = cfg.window_height {
-        out.push_str(&format!("window_height={}\n", h.clamp(240, 900)));
+        out.push_str(&format!("window_height={}\n", h.clamp(MIN_WIN_HEIGHT, MAX_WIN_HEIGHT)));
     }
-    out.push_str(&format!("selected_screen_index={}\n", cfg.selected_screen_index));
+    out.push_str(&format!("selected_screen_index={}\n", cfg.selected_screen_index.min(MAX_SCREEN_INDEX)));
     out.push_str(&format!("osd_enabled={}\n", cfg.osd_enabled));
     out.push_str(&format!("osd_position={}\n", cfg.osd_position.as_str()));
-    out.push_str(&format!("osd_vertical_indent={}\n", cfg.osd_vertical_indent.clamp(0, 400)));
-    out.push_str(&format!("osd_horizontal_indent={}\n", cfg.osd_horizontal_indent.clamp(0, 400)));
-    out.push_str(&format!("osd_display_sec={}\n", cfg.osd_display_sec.clamp(1, 15)));
+    out.push_str(&format!("osd_vertical_indent={}\n", cfg.osd_vertical_indent.clamp(0, MAX_OSD_INDENT)));
+    out.push_str(&format!("osd_horizontal_indent={}\n", cfg.osd_horizontal_indent.clamp(0, MAX_OSD_INDENT)));
+    out.push_str(&format!("osd_display_sec={}\n", cfg.osd_display_sec.clamp(MIN_OSD_SEC, MAX_OSD_SEC)));
     out.push_str(&format!("osd_react_all={}\n", cfg.osd_react_all));
-    out.push_str(&format!("cycle_devices_hotkey={}\n", cfg.cycle_devices_hotkey));
-    out.push_str(&format!("open_mixer_hotkey={}\n", cfg.open_mixer_hotkey));
-    out.push_str(&format!("volume_up_hotkey={}\n", cfg.volume_up_hotkey));
-    out.push_str(&format!("volume_down_hotkey={}\n", cfg.volume_down_hotkey));
-    out.push_str(&format!("device_mute_hotkey={}\n", cfg.device_mute_hotkey));
-    out.push_str(&format!("fg_volume_up_hotkey={}\n", cfg.fg_volume_up_hotkey));
-    out.push_str(&format!("fg_volume_down_hotkey={}\n", cfg.fg_volume_down_hotkey));
-    out.push_str(&format!("fg_volume_mute_hotkey={}\n", cfg.fg_volume_mute_hotkey));
+    out.push_str(&format!("cycle_devices_hotkey={}\n", sanitize_ini_value(&cfg.cycle_devices_hotkey)));
+    out.push_str(&format!("open_mixer_hotkey={}\n", sanitize_ini_value(&cfg.open_mixer_hotkey)));
+    out.push_str(&format!("volume_up_hotkey={}\n", sanitize_ini_value(&cfg.volume_up_hotkey)));
+    out.push_str(&format!("volume_down_hotkey={}\n", sanitize_ini_value(&cfg.volume_down_hotkey)));
+    out.push_str(&format!("device_mute_hotkey={}\n", sanitize_ini_value(&cfg.device_mute_hotkey)));
+    out.push_str(&format!("fg_volume_up_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_up_hotkey)));
+    out.push_str(&format!("fg_volume_down_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_down_hotkey)));
+    out.push_str(&format!("fg_volume_mute_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_mute_hotkey)));
     for (i, d) in cfg.cycle_devices.iter().enumerate() {
         out.push_str(&format!(
             "cycle_device_{}={} | {}\n",
@@ -826,10 +923,53 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     out
 }
 
+fn decode_cp1251_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe { MultiByteToWideChar(1251, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide_buf = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(1251, 0, bytes.as_ptr(), len, wide_buf.as_mut_ptr(), needed)
+    };
+    if written <= 0 {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&wide_buf[..written as usize]))
+    }
+}
+
 pub fn load_config(path: &Path) -> AppConfig {
-    match fs::read_to_string(path) {
-        Ok(s) => parse_ini(&s),
-        Err(_) => AppConfig::default(),
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                append_log(&format!("[WARN] load_config read {}: {e}", path.display()));
+            }
+            return AppConfig::default();
+        }
+    };
+    let sliced = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match std::str::from_utf8(sliced) {
+        Ok(s) => parse_ini(s),
+        Err(_) => {
+            let bak = path.with_file_name("volumey_rs.ini.nonutf8.bak");
+            if !bak.exists() {
+                let _ = fs::write(&bak, &bytes);
+            }
+            append_log(&format!(
+                "[WARN] {} is not valid UTF-8, decoding as Windows-1251 (backup saved to {})",
+                path.display(),
+                bak.display()
+            ));
+            let decoded = decode_cp1251_bytes(sliced)
+                .unwrap_or_else(|| String::from_utf8_lossy(sliced).into_owned());
+            parse_ini(&decoded)
+        }
     }
 }
 
@@ -868,9 +1008,9 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
 
 pub fn clamp_volume_with_limit(vol: u32, cfg: &AppConfig) -> u32 {
     let cap = if cfg.volume_limit_enabled {
-        cfg.volume_limit.clamp(10, 100)
+        cfg.volume_limit.clamp(MIN_VOLUME_LIMIT, MAX_VOLUME_LIMIT)
     } else {
-        100
+        MAX_VOLUME_LIMIT
     };
     vol.min(cap)
 }
@@ -910,8 +1050,8 @@ pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
 }
 
 pub fn format_hotkey_from_vk(mods: u32, vk: u32) -> Option<String> {
-    // Ignore bare modifier presses
-    if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+    // Ignore bare modifier presses and IME VK_PROCESSKEY (0xE5).
+    if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE5) {
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
@@ -959,6 +1099,15 @@ fn vk_to_name(vk: u32) -> String {
         0x22 => "PageDown".to_string(),
         0xBB => "Plus".to_string(),
         0xBD => "Minus".to_string(),
+        0xBA => "Semicolon".to_string(),
+        0xBC => "Comma".to_string(),
+        0xBE => "Period".to_string(),
+        0xBF => "Slash".to_string(),
+        0xC0 => "Backtick".to_string(),
+        0xDB => "LBracket".to_string(),
+        0xDC => "Backslash".to_string(),
+        0xDD => "RBracket".to_string(),
+        0xDE => "Quote".to_string(),
         0x2D => "Insert".to_string(),
         0x2E => "Delete".to_string(),
         0x1B => "Esc".to_string(),
@@ -1003,6 +1152,15 @@ fn parse_vk(low: &str) -> Option<u32> {
         "pagedown" | "pgdn" => return Some(0x22),
         "plus" | "add" | "oem_plus" => return Some(0xBB),
         "minus" | "sub" | "oem_minus" => return Some(0xBD),
+        "semicolon" => return Some(0xBA),
+        "comma" => return Some(0xBC),
+        "period" | "dot" => return Some(0xBE),
+        "slash" => return Some(0xBF),
+        "backtick" | "tilde" => return Some(0xC0),
+        "lbracket" => return Some(0xDB),
+        "backslash" => return Some(0xDC),
+        "rbracket" => return Some(0xDD),
+        "quote" => return Some(0xDE),
         "insert" | "ins" => return Some(0x2D),
         "delete" | "del" => return Some(0x2E),
         "esc" | "escape" => return Some(0x1B),
@@ -1049,14 +1207,17 @@ fn parse_vk(low: &str) -> Option<u32> {
 }
 
 pub fn append_log(msg: &str) {
+    static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = LOG_LOCK.get_or_init(|| Mutex::new(())).lock();
     let p = log_path_next_to_exe();
     if let Ok(meta) = fs::metadata(&p) {
         if meta.len() > MAX_LOG_BYTES {
             let bak = PathBuf::from(format!("{}.1", p.display()));
             let _ = fs::remove_file(&bak);
             if fs::rename(&p, &bak).is_err() {
-                let _ = fs::copy(&p, &bak);
-                let _ = fs::write(&p, b"");
+                if fs::copy(&p, &bak).is_ok() {
+                    let _ = fs::write(&p, b"");
+                }
             }
         }
     }
@@ -1077,6 +1238,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serialize_ini_strips_crlf_from_string_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.volume_limit_enabled = true;
+        cfg.system_sounds_name = "Sys\r\nagc_max_boost_db=96".to_string();
+        cfg.music_app_name = "Music\nvolume_limit_enabled=false".to_string();
+        cfg.volume_up_hotkey = "Ctrl+Up\r\nvolume_step=99".to_string();
+        let ini = serialize_ini(&cfg);
+        assert!(!ini.lines().any(|l| l.starts_with("agc_max_boost_db=96")));
+        assert!(!ini.lines().any(|l| l.starts_with("volume_limit_enabled=false")));
+        assert!(!ini.lines().any(|l| l.starts_with("volume_step=99")));
+        let parsed = parse_ini(&ini);
+        assert!(parsed.volume_limit_enabled);
+        assert_eq!(parsed.agc_max_boost_db, 0);
+        assert_eq!(parsed.volume_step, 2);
+    }
+
+    #[test]
     fn ini_full_parity_roundtrip() {
         let cfg = AppConfig {
             theme_mode: ThemeMode::Light,
@@ -1088,9 +1266,15 @@ mod tests {
             sync_app_volume: true,
             prevent_balance_reset: true,
             music_app_name: "spotify.exe".to_string(),
+            agc_schema: CURRENT_AGC_SCHEMA,
             agc_target_db: -16,
             agc_max_boost_db: 10,
             agc_max_cut_db: 15,
+            agc_attack_ms: 25,
+            agc_release_ms: 420,
+            agc_gate_db: -55,
+            agc_hold_ms: 200,
+            agc_return_ms: 850,
             agc_toggle_hotkey: "Ctrl+Alt+A".to_string(),
             popup_enabled: true,
             always_on_top: false,
@@ -1109,7 +1293,7 @@ mod tests {
             osd_horizontal_indent: 24,
             osd_display_sec: 4,
             osd_react_all: true,
-            cycle_devices_hotkey: "Ctrl+Alt+F9".to_string(),
+            cycle_devices_hotkey: "Ctrl+MediaStop".to_string(),
             open_mixer_hotkey: "Ctrl+Alt+V".to_string(),
             volume_up_hotkey: "Ctrl+Numpad8".to_string(),
             volume_down_hotkey: "Ctrl+Numpad2".to_string(),
@@ -1120,11 +1304,11 @@ mod tests {
             cycle_devices: vec![
                 CycleDeviceEntry {
                     id: "{id1}".to_string(),
-                    name: "Динамики (HD Audio)".to_string(),
+                    name: "Динамики (Realtek(R) Audio)".to_string(),
                 },
                 CycleDeviceEntry {
                     id: "{id2}".to_string(),
-                    name: "Колонка BT (Mini Stereo)".to_string(),
+                    name: "Станция Алиса (Станция Мини 3 Stereo)".to_string(),
                 },
             ],
             device_icons: vec![("{id1}".to_string(), "headset".to_string())],
@@ -1139,7 +1323,7 @@ mod tests {
             }],
             device_hotkeys: vec![EntityHotkey {
                 target_key: "{id2}".to_string(),
-                label: "BT".to_string(),
+                label: "Алиса".to_string(),
                 primary_hotkey: "Ctrl+Alt+1".to_string(),
                 secondary_hotkey: "Ctrl+Alt+2".to_string(),
                 mute_hotkey: String::new(),
@@ -1160,6 +1344,12 @@ mod tests {
         assert_eq!(p.agc_target_db, -16);
         assert_eq!(p.agc_max_boost_db, 10);
         assert_eq!(p.agc_max_cut_db, 15);
+        assert_eq!(p.agc_attack_ms, 25);
+        assert_eq!(p.agc_release_ms, 420);
+        assert_eq!(p.agc_gate_db, -55);
+        assert_eq!(p.agc_hold_ms, 200);
+        assert_eq!(p.agc_return_ms, 850);
+        assert_eq!(p.agc_schema, CURRENT_AGC_SCHEMA);
         assert_eq!(p.agc_toggle_hotkey, "Ctrl+Alt+A");
         assert_eq!(p.get_device_icon_spec("{id1}"), "headset");
         assert!(!p.always_on_top);
@@ -1177,7 +1367,7 @@ mod tests {
         assert_eq!(p.osd_horizontal_indent, 24);
         assert_eq!(p.osd_display_sec, 4);
         assert!(p.osd_react_all);
-        assert_eq!(p.cycle_devices[1].name, "Колонка BT (Mini Stereo)");
+        assert_eq!(p.cycle_devices[1].name, "Станция Алиса (Станция Мини 3 Stereo)");
         assert_eq!(p.app_hotkeys.len(), 1);
         assert_eq!(p.app_hotkeys[0].mute_hotkey, "Ctrl+Shift+M");
         assert_eq!(p.device_hotkeys.len(), 1);
@@ -1240,7 +1430,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.cycle_devices.push(CycleDeviceEntry {
             id: "dev|1".to_string(),
-            name: "Speakers | HD Audio (100%)".to_string(),
+            name: "Speakers | Realtek (100%)".to_string(),
         });
         cfg.app_hotkeys.push(EntityHotkey {
             target_key: "app|main.exe".to_string(),
@@ -1254,14 +1444,14 @@ mod tests {
         let ini = serialize_ini(&cfg);
         let parsed = parse_ini(&ini);
         assert_eq!(parsed.cycle_devices[0].id, "dev|1");
-        assert_eq!(parsed.cycle_devices[0].name, "Speakers | HD Audio (100%)");
+        assert_eq!(parsed.cycle_devices[0].name, "Speakers | Realtek (100%)");
         assert_eq!(parsed.app_hotkeys[0].target_key, "app|main.exe");
         assert_eq!(parsed.app_hotkeys[0].label, "Player | Hi-Fi 50%");
     }
 
     #[test]
     fn parse_and_format_extended_hotkeys() {
-        for raw in ["Ctrl+Alt+F9", "Ctrl+Numpad5", "Alt+Enter", "Shift+Pause", "Alt+NumAdd", "Win+F12"] {
+        for raw in ["Ctrl+MediaStop", "Ctrl+Numpad5", "Alt+Enter", "Shift+Pause", "Alt+NumAdd", "Win+F12"] {
             let hk = parse_hotkey(raw).unwrap().unwrap();
             let fmt = format_hotkey_from_vk(hk.modifiers, hk.vk).unwrap();
             let hk2 = parse_hotkey(&fmt).unwrap().unwrap();
@@ -1269,6 +1459,9 @@ mod tests {
             assert_eq!(hk.vk, hk2.vk);
         }
         assert!(format_hotkey_from_vk(MOD_CONTROL, 0x11).is_none());
+        assert!(format_hotkey_from_vk(0, 0xE5).is_none());
+        let oem = parse_hotkey("Ctrl+Slash").unwrap().unwrap();
+        assert_eq!(format_hotkey_from_vk(oem.modifiers, oem.vk).unwrap(), "Ctrl+Slash");
         assert!(parse_hotkey("Ctrl+UnknownKey").is_err());
         assert!(parse_hotkey("Ctrl+").is_err());
     }
@@ -1302,10 +1495,54 @@ mod tests {
         assert_eq!(p2.get_device_icon_spec("{dev-1}"), "auto");
         assert_eq!(p2.device_icons.len(), 1);
 
-        let clamped = parse_ini("agc_target_db=-99\nagc_max_boost_db=99\nagc_max_cut_db=99\n");
-        assert_eq!(clamped.agc_target_db, -24);
-        assert_eq!(clamped.agc_max_boost_db, 18);
-        assert_eq!(clamped.agc_max_cut_db, 24);
+        let clamped = parse_ini("agc_schema=2\nagc_target_db=-120\nagc_max_boost_db=150\nagc_max_cut_db=150\nagc_attack_ms=0\nagc_release_ms=999999\n");
+        assert_eq!(clamped.agc_target_db, MIN_AGC_DB);
+        assert_eq!(clamped.agc_max_boost_db, MAX_AGC_GAIN_DB);
+        assert_eq!(clamped.agc_max_cut_db, MAX_AGC_CUT_DB);
+        assert_eq!(clamped.agc_attack_ms, MIN_AGC_TIME_MS);
+        assert_eq!(clamped.agc_release_ms, MAX_AGC_TIME_MS);
+    }
+
+    #[test]
+    fn custom_unlimited_values_and_legacy_boost_migration() {
+        let legacy = parse_ini("agc_target_db=-18\nagc_max_boost_db=12\nagc_max_cut_db=18\n");
+        assert_eq!(legacy.agc_schema, CURRENT_AGC_SCHEMA);
+        assert_eq!(legacy.agc_max_boost_db, 0);
+        assert_eq!(legacy.agc_target_db, -18);
+
+        let v2 = parse_ini(
+            "agc_schema=2\nvolume_step=50\nvolume_limit=5\nwindow_width=1440\nwindow_height=1080\nosd_vertical_indent=900\nosd_display_sec=120\nagc_target_db=-72\nagc_max_boost_db=48\nagc_max_cut_db=48\nagc_attack_ms=1500\nagc_release_ms=4000\nagc_gate_db=-80\nagc_hold_ms=2500\nagc_return_ms=5000\n",
+        );
+        assert_eq!(v2.volume_step, 50);
+        assert_eq!(v2.volume_limit, 5);
+        assert_eq!(v2.window_width, 1440);
+        assert_eq!(v2.window_height, Some(1080));
+        assert_eq!(v2.osd_vertical_indent, 900);
+        assert_eq!(v2.osd_display_sec, 120);
+        assert_eq!(v2.agc_target_db, -72);
+        assert_eq!(v2.agc_max_boost_db, 48);
+        assert_eq!(v2.agc_max_cut_db, MAX_AGC_CUT_DB);
+        assert_eq!(v2.agc_attack_ms, 1500);
+        assert_eq!(v2.agc_release_ms, 4000);
+        assert_eq!(v2.agc_gate_db, -80);
+        assert_eq!(v2.agc_hold_ms, 2500);
+        assert_eq!(v2.agc_return_ms, 5000);
+
+        let rt = parse_ini(&serialize_ini(&v2));
+        assert_eq!(rt.volume_step, 50);
+        assert_eq!(rt.window_width, 1440);
+        assert_eq!(rt.window_height, Some(1080));
+        assert_eq!(rt.osd_display_sec, 120);
+        assert_eq!(rt.agc_target_db, -72);
+        assert_eq!(rt.agc_max_boost_db, 48);
+        assert_eq!(rt.agc_max_cut_db, MAX_AGC_CUT_DB);
+        assert_eq!(rt.agc_attack_ms, 1500);
+        assert_eq!(rt.agc_release_ms, 4000);
+
+        let pos_db = parse_ini("agc_schema=2\nagc_target_db=16\nagc_gate_db=50\nwindow_width=100\n");
+        assert_eq!(pos_db.agc_target_db, -16);
+        assert_eq!(pos_db.agc_gate_db, -50);
+        assert_eq!(pos_db.window_width, MIN_WIN_WIDTH);
     }
 
     #[test]

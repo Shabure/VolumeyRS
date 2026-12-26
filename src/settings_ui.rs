@@ -1,20 +1,30 @@
 use crate::audio::{self, AudioDevice};
 use crate::config::{
     format_hotkey_from_vk, AppConfig, AppLang, CycleDeviceEntry, EntityHotkey, OsdPosition,
-    ThemeMode, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    ThemeMode, MAX_AGC_CUT_DB, MAX_AGC_DB, MAX_AGC_GAIN_DB, MAX_AGC_HOLD_MS, MAX_AGC_TIME_MS, MAX_OSD_INDENT,
+    MAX_OSD_SEC, MAX_SCREEN_INDEX, MAX_VOLUME_LIMIT, MAX_VOLUME_STEP, MAX_WIN_WIDTH, MIN_AGC_DB,
+    MIN_AGC_GAIN_DB, MIN_AGC_HOLD_MS, MIN_AGC_TIME_MS, MIN_OSD_SEC, MIN_VOLUME_LIMIT,
+    MIN_VOLUME_STEP, MIN_WIN_WIDTH, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 use crate::gdiplus::GpCanvas;
 use crate::icons;
 use crate::theme::{apply_dwm_frame, effective_is_dark, Palette};
+use crate::ui::{clipboard_read_text, clipboard_write_text, measure_text_width};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_SETCURSOR: u32 = 0x0020;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_TIMER: u32 = 0x0113;
+const TIMER_APP_HINT: usize = 1;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -23,6 +33,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
 const HTCLIENT: u32 = 1;
 const TME_LEAVE: u32 = 0x0000_0002;
@@ -33,7 +44,9 @@ const LOGPIXELSX: i32 = 88;
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_SHOW: i32 = 5;
 const TRANSPARENT_BK: i32 = 1;
@@ -41,6 +54,7 @@ const DT_LEFT: u32 = 0x0000;
 const DT_CENTER: u32 = 0x0001;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
+const DT_NOPREFIX: u32 = 0x0800;
 const DT_END_ELLIPSIS: u32 = 0x8000;
 const SRCCOPY: u32 = 0x00CC_0020;
 const VK_CONTROL: i32 = 0x11;
@@ -51,6 +65,15 @@ const VK_RWIN: i32 = 0x5C;
 const VK_ESCAPE: usize = 0x1B;
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
+const VK_END: usize = 0x23;
+const VK_HOME: usize = 0x24;
+const VK_LEFT: usize = 0x25;
+const VK_RIGHT: usize = 0x27;
+const VK_DELETE: usize = 0x2E;
+const VK_A: usize = 0x41;
+const VK_C: usize = 0x43;
+const VK_V: usize = 0x56;
+const VK_X: usize = 0x58;
 const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
 const IDC_HAND: usize = 32649;
@@ -68,6 +91,15 @@ const WM_NULL: u32 = 0x0000;
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+struct MinMaxInfo {
+    pt_reserved: Point,
+    pt_max_size: Point,
+    pt_max_position: Point,
+    pt_min_track_size: Point,
+    pt_max_track_size: Point,
 }
 
 #[repr(C)]
@@ -116,6 +148,8 @@ struct PaintStruct {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(hmod: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetTickCount64() -> u64;
 }
 
 #[link(name = "user32")]
@@ -143,9 +177,13 @@ extern "system" {
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+    fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseCapture() -> i32;
     fn IsWindow(hwnd: *mut c_void) -> i32;
     fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
     fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
+    fn UpdateWindow(hwnd: *mut c_void) -> i32;
     fn BeginPaint(hwnd: *mut c_void, ps: *mut PaintStruct) -> *mut c_void;
     fn EndPaint(hwnd: *mut c_void, ps: *const PaintStruct) -> i32;
     fn LoadImageW(
@@ -190,6 +228,8 @@ extern "system" {
         rect: *const Rect,
     ) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
+    fn SetTimer(hwnd: *mut c_void, id: usize, ms: u32, func: *mut c_void) -> usize;
+    fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -201,6 +241,9 @@ extern "system" {
     fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
     fn DeleteObject(obj: *mut c_void) -> i32;
     fn BitBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, rop: u32) -> i32;
+    fn SaveDC(hdc: *mut c_void) -> i32;
+    fn RestoreDC(hdc: *mut c_void, saved: i32) -> i32;
+    fn IntersectClipRect(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn CreateFontW(
@@ -229,8 +272,41 @@ fn in_rect(rc: Rect, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        Some(Rect { left, top, right, bottom })
+    } else {
+        None
+    }
+}
+
+fn byte_idx_at(text: &str, char_idx: usize) -> usize {
+    text.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(text.len())
+}
+
+fn adjust_window_rect_for_dpi(wr: &mut Rect, style: u32, ex_style: u32, dpi: u32) {
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !user32.is_null() {
+            let p = GetProcAddress(user32, b"AdjustWindowRectExForDpi\0".as_ptr());
+            if !p.is_null() {
+                type FnAdj = unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32;
+                let func: FnAdj = std::mem::transmute(p);
+                if func(wr, style, 0, ex_style, dpi.max(96)) != 0 {
+                    return;
+                }
+            }
+        }
+        AdjustWindowRectEx(wr, style, 0, ex_style);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
+pub(crate) enum SettingsTab {
     General = 0,
     Hotkeys = 1,
     Osd = 2,
@@ -268,12 +344,20 @@ enum HitAction {
     Tab(SettingsTab),
     Toggle(ToggleId),
     StepField(StepId, i32),
+    EditStepper(StepId),
     CycleEnum(EnumId),
     CaptureHotkey(HotkeySlot),
     ClearHotkey(HotkeySlot),
     FocusText(TextField),
+    ResetWindowHeightAuto,
     ToggleCycleDevice(usize),
+    RemoveCycleDevice(usize),
     MoveCycleDevice(usize, i32),
+    ScrollBar {
+        track_top: i32,
+        track_h: i32,
+        thumb_h: i32,
+    },
     PreviewOsd,
     ResetDefaults,
     AddRunningAppHotkey,
@@ -301,8 +385,8 @@ enum ToggleId {
     PreventBalance,
 }
 
-#[derive(Clone, Copy)]
-enum StepId {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepId {
     VolumeStep,
     WindowWidth,
     ScreenIndex,
@@ -313,6 +397,69 @@ enum StepId {
     AgcTargetDb,
     AgcMaxBoostDb,
     AgcMaxCutDb,
+    AgcAttackMs,
+    AgcReleaseMs,
+    AgcGateDb,
+    AgcHoldMs,
+    AgcReturnMs,
+}
+
+fn stepper_allows_minus(id: StepId) -> bool {
+    matches!(id, StepId::AgcTargetDb | StepId::AgcGateDb)
+}
+
+fn stepper_raw_text(cfg: &AppConfig, id: StepId) -> String {
+    match id {
+        StepId::VolumeStep => cfg.volume_step.to_string(),
+        StepId::WindowWidth => cfg.window_width.to_string(),
+        StepId::ScreenIndex => cfg.selected_screen_index.to_string(),
+        StepId::OsdVIndent => cfg.osd_vertical_indent.to_string(),
+        StepId::OsdHIndent => cfg.osd_horizontal_indent.to_string(),
+        StepId::OsdSec => cfg.osd_display_sec.to_string(),
+        StepId::VolumeLimit => cfg.volume_limit.to_string(),
+        StepId::AgcTargetDb => cfg.agc_target_db.to_string(),
+        StepId::AgcMaxBoostDb => cfg.agc_max_boost_db.to_string(),
+        StepId::AgcMaxCutDb => cfg.agc_max_cut_db.to_string(),
+        StepId::AgcAttackMs => cfg.agc_attack_ms.to_string(),
+        StepId::AgcReleaseMs => cfg.agc_release_ms.to_string(),
+        StepId::AgcGateDb => cfg.agc_gate_db.to_string(),
+        StepId::AgcHoldMs => cfg.agc_hold_ms.to_string(),
+        StepId::AgcReturnMs => cfg.agc_return_ms.to_string(),
+    }
+}
+
+pub(crate) fn commit_stepper_text(cfg: &mut AppConfig, id: StepId, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return false;
+    }
+    let Ok(val) = trimmed.parse::<i64>() else {
+        return false;
+    };
+    match id {
+        StepId::VolumeStep => cfg.volume_step = val.clamp(MIN_VOLUME_STEP as i64, MAX_VOLUME_STEP as i64) as u32,
+        StepId::WindowWidth => cfg.window_width = val.clamp(MIN_WIN_WIDTH as i64, MAX_WIN_WIDTH as i64) as i32,
+        StepId::ScreenIndex => cfg.selected_screen_index = val.clamp(0, MAX_SCREEN_INDEX as i64) as usize,
+        StepId::OsdVIndent => cfg.osd_vertical_indent = val.clamp(0, MAX_OSD_INDENT as i64) as i32,
+        StepId::OsdHIndent => cfg.osd_horizontal_indent = val.clamp(0, MAX_OSD_INDENT as i64) as i32,
+        StepId::OsdSec => cfg.osd_display_sec = val.clamp(MIN_OSD_SEC as i64, MAX_OSD_SEC as i64) as u32,
+        StepId::VolumeLimit => cfg.volume_limit = val.clamp(MIN_VOLUME_LIMIT as i64, MAX_VOLUME_LIMIT as i64) as u32,
+        StepId::AgcTargetDb => {
+            let neg = if val > 0 { -val } else { val };
+            cfg.agc_target_db = neg.clamp(MIN_AGC_DB as i64, MAX_AGC_DB as i64) as i32;
+        }
+        StepId::AgcMaxBoostDb => cfg.agc_max_boost_db = val.clamp(MIN_AGC_GAIN_DB as i64, MAX_AGC_GAIN_DB as i64) as u32,
+        StepId::AgcMaxCutDb => cfg.agc_max_cut_db = val.clamp(MIN_AGC_GAIN_DB as i64, MAX_AGC_CUT_DB as i64) as u32,
+        StepId::AgcAttackMs => cfg.agc_attack_ms = val.clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32,
+        StepId::AgcReleaseMs => cfg.agc_release_ms = val.clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32,
+        StepId::AgcGateDb => {
+            let neg = if val > 0 { -val } else { val };
+            cfg.agc_gate_db = neg.clamp(MIN_AGC_DB as i64, MAX_AGC_DB as i64) as i32;
+        }
+        StepId::AgcHoldMs => cfg.agc_hold_ms = val.clamp(MIN_AGC_HOLD_MS as i64, MAX_AGC_HOLD_MS as i64) as u32,
+        StepId::AgcReturnMs => cfg.agc_return_ms = val.clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32,
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +477,11 @@ struct Hit {
 enum PostAction {
     CloseOnly,
     SaveAndClose(fn(AppConfig), AppConfig),
+    SaveAndStay(fn(AppConfig), AppConfig),
+    ApplyThemeFrame(bool),
+    SetTitle(&'static str),
+    ApplyThemeAndTitle(bool, &'static str),
+    PreviewOsd(fn(AppConfig), AppConfig),
     PickAppToAdd,
     PickDeviceToAdd,
     PickDeviceIcon(usize),
@@ -340,6 +492,104 @@ pub fn scaled_settings_client_size(dpi: u32) -> (i32, i32) {
     (((640.0 * s).round() as i32).max(480), ((560.0 * s).round() as i32).max(420))
 }
 
+struct SettingsGdiCache {
+    dc: *mut c_void,
+    bm: *mut c_void,
+    old_bm: *mut c_void,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    f_title: *mut c_void,
+    f_body: *mut c_void,
+    f_bold: *mut c_void,
+    f_mdl2_sm: *mut c_void,
+}
+
+impl SettingsGdiCache {
+    fn empty() -> Self {
+        Self {
+            dc: ptr::null_mut(),
+            bm: ptr::null_mut(),
+            old_bm: ptr::null_mut(),
+            w: 0,
+            h: 0,
+            dpi: 0,
+            f_title: ptr::null_mut(),
+            f_body: ptr::null_mut(),
+            f_bold: ptr::null_mut(),
+            f_mdl2_sm: ptr::null_mut(),
+        }
+    }
+
+    fn ensure_buf(&mut self, screen_dc: *mut c_void, w: i32, h: i32) -> *mut c_void {
+        if self.w == w && self.h == h && !self.dc.is_null() && !self.bm.is_null() {
+            return self.dc;
+        }
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.old_bm.is_null() {
+                    SelectObject(self.dc, self.old_bm);
+                }
+                if !self.bm.is_null() {
+                    DeleteObject(self.bm);
+                }
+                DeleteDC(self.dc);
+            }
+            let dc = CreateCompatibleDC(screen_dc);
+            let bm = CreateCompatibleBitmap(screen_dc, w, h);
+            let old_bm = SelectObject(dc, bm);
+            self.dc = dc;
+            self.bm = bm;
+            self.old_bm = old_bm;
+            self.w = w;
+            self.h = h;
+            dc
+        }
+    }
+
+    fn ensure_fonts(&mut self, dpi: u32, s: f32) {
+        let eff = if dpi == 0 { 96 } else { dpi };
+        if self.dpi == eff && !self.f_body.is_null() {
+            return;
+        }
+        unsafe {
+            for f in [&mut self.f_title, &mut self.f_body, &mut self.f_bold, &mut self.f_mdl2_sm] {
+                if !f.is_null() {
+                    DeleteObject(*f);
+                    *f = ptr::null_mut();
+                }
+            }
+            let sc = |v: i32| ((v as f32) * s).round() as i32;
+            self.f_title = CreateFontW(-sc(18), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            self.f_body = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            self.f_bold = CreateFontW(-sc(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            self.f_mdl2_sm = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe MDL2 Assets").as_ptr());
+        }
+        self.dpi = eff;
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            for f in [&mut self.f_title, &mut self.f_body, &mut self.f_bold, &mut self.f_mdl2_sm] {
+                if !f.is_null() {
+                    DeleteObject(*f);
+                    *f = ptr::null_mut();
+                }
+            }
+            if !self.dc.is_null() {
+                if !self.old_bm.is_null() {
+                    SelectObject(self.dc, self.old_bm);
+                }
+                if !self.bm.is_null() {
+                    DeleteObject(self.bm);
+                }
+                DeleteDC(self.dc);
+            }
+        }
+        *self = Self::empty();
+    }
+}
+
 struct SettingsState {
     hwnd: *mut c_void,
     draft: AppConfig,
@@ -347,15 +597,25 @@ struct SettingsState {
     initial_launch_at_startup: bool,
     devices: Vec<AudioDevice>,
     dev_icon_previews: HashMap<(usize, String, i32), *mut c_void>,
+    gdi: SettingsGdiCache,
     tab: SettingsTab,
+    hotkey_failures: Vec<String>,
     recording: Option<HotkeySlot>,
     focused_text: Option<TextField>,
+    text_cursor: usize,
+    text_sel_all: bool,
+    editing_step: Option<(StepId, String, usize, bool)>,
     hits: Vec<Hit>,
     hover_idx: Option<usize>,
     pressed_idx: Option<usize>,
+    recalc_hover: bool,
     tracking_mouse: bool,
     scroll_y: i32,
     max_scroll: i32,
+    scroll_drag: Option<(i32, i32, i32)>, // (track_top, track_h, thumb_h)
+    reset_confirm: bool,
+    app_pick_hint_until: u64,
+    startup_err: Option<String>,
     on_save: fn(AppConfig),
     on_close: fn(),
     on_preview_osd: fn(AppConfig),
@@ -364,17 +624,52 @@ struct SettingsState {
 static mut SETTINGS: *mut SettingsState = ptr::null_mut();
 static mut SETTINGS_CLASS_REG: bool = false;
 
-pub fn open_settings(
+pub(crate) fn open_settings_on_tab(
     cfg: AppConfig,
+    initial_tab: SettingsTab,
+    hotkey_failures: Vec<String>,
     on_save: fn(AppConfig),
     on_close: fn(),
     on_preview_osd: fn(AppConfig),
 ) {
     unsafe {
         if !SETTINGS.is_null() {
-            let st = &*SETTINGS;
-            if IsWindow(st.hwnd) != 0 {
-                SetForegroundWindow(st.hwnd);
+            let existing = {
+                let st = &mut *SETTINGS;
+                if IsWindow(st.hwnd) != 0 {
+                    st.draft = cfg.clone();
+                    let startup_on = crate::config::is_launch_at_startup();
+                    st.launch_at_startup = startup_on;
+                    st.initial_launch_at_startup = startup_on;
+                    st.tab = initial_tab;
+                    st.hotkey_failures = hotkey_failures.clone();
+                    st.scroll_y = 0;
+                    st.recording = None;
+                    st.editing_step = None;
+                    st.focused_text = None;
+                    st.text_sel_all = false;
+                    st.reset_confirm = false;
+                    st.startup_err = None;
+                    if initial_tab == SettingsTab::DevicesAndLimits || initial_tab == SettingsTab::Hotkeys {
+                        st.devices = audio::list_playback_devices().unwrap_or_default();
+                        st.clear_dev_icon_previews();
+                    }
+                    let title = if st.draft.language == AppLang::En {
+                        "volumey-rs Settings"
+                    } else {
+                        "volumey-rs - Настройки"
+                    };
+                    Some((st.hwnd, effective_is_dark(st.draft.theme_mode), title))
+                } else {
+                    None
+                }
+            };
+            if let Some((hwnd, dark, title)) = existing {
+                // Invoke synchronous Win32 window activation/frame APIs outside &mut *SETTINGS to avoid reentrant aliasing UB.
+                apply_dwm_frame(hwnd, dark);
+                SetWindowTextW(hwnd, wide(title).as_ptr());
+                SetForegroundWindow(hwnd);
+                InvalidateRect(hwnd, ptr::null(), 0);
                 return;
             }
         }
@@ -411,10 +706,10 @@ pub fn open_settings(
             RegisterClassExW(&wc);
             SETTINGS_CLASS_REG = true;
         }
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VISIBLE;
         let (cw, ch) = scaled_settings_client_size(dpi);
         let mut wr = Rect { left: 0, top: 0, right: cw, bottom: ch };
-        AdjustWindowRectEx(&mut wr, style, 0, 0);
+        adjust_window_rect_for_dpi(&mut wr, style, 0, dpi);
         let win_w = wr.right - wr.left;
         let win_h = wr.bottom - wr.top;
         let sx = (GetSystemMetrics(0) - win_w) / 2;
@@ -452,15 +747,25 @@ pub fn open_settings(
             initial_launch_at_startup: startup_on,
             devices,
             dev_icon_previews: HashMap::new(),
-            tab: SettingsTab::General,
+            gdi: SettingsGdiCache::empty(),
+            tab: initial_tab,
+            hotkey_failures,
             recording: None,
             focused_text: None,
+            text_cursor: 0,
+            text_sel_all: false,
+            editing_step: None,
             hits: Vec::new(),
             hover_idx: None,
             pressed_idx: None,
+            recalc_hover: false,
             tracking_mouse: false,
             scroll_y: 0,
             max_scroll: 0,
+            scroll_drag: None,
+            reset_confirm: false,
+            app_pick_hint_until: 0,
+            startup_err: None,
             on_save,
             on_close,
             on_preview_osd,
@@ -566,13 +871,69 @@ impl SettingsState {
         }
     }
 
+    fn commit_active_step(&mut self) {
+        if let Some((sid, txt, _, _)) = self.editing_step.take() {
+            let _ = commit_stepper_text(&mut self.draft, sid, &txt);
+        }
+    }
+
+    fn collect_hotkey_counts(&self) -> HashMap<(u32, u32), usize> {
+        let mut counts = HashMap::new();
+        let mut add = |s: &str| {
+            if let Ok(Some(hk)) = crate::config::parse_hotkey(s) {
+                *counts.entry((hk.modifiers, hk.vk)).or_insert(0) += 1;
+            }
+        };
+        add(&self.draft.cycle_devices_hotkey);
+        add(&self.draft.open_mixer_hotkey);
+        add(&self.draft.volume_up_hotkey);
+        add(&self.draft.volume_down_hotkey);
+        add(&self.draft.device_mute_hotkey);
+        add(&self.draft.fg_volume_up_hotkey);
+        add(&self.draft.fg_volume_down_hotkey);
+        add(&self.draft.fg_volume_mute_hotkey);
+        add(&self.draft.agc_toggle_hotkey);
+        for h in &self.draft.app_hotkeys {
+            add(&h.primary_hotkey);
+            add(&h.secondary_hotkey);
+            add(&h.mute_hotkey);
+        }
+        for h in &self.draft.device_hotkeys {
+            add(&h.primary_hotkey);
+            add(&h.secondary_hotkey);
+            add(&h.vol_up_hotkey);
+            add(&h.vol_down_hotkey);
+        }
+        counts
+    }
+
+    fn is_hotkey_dup(counts: &HashMap<(u32, u32), usize>, raw: &str) -> bool {
+        if let Ok(Some(hk)) = crate::config::parse_hotkey(raw) {
+            counts.get(&(hk.modifiers, hk.vk)).copied().unwrap_or(0) >= 2
+        } else {
+            false
+        }
+    }
+
     fn handle_action(&mut self, act: HitAction) -> Option<PostAction> {
+        let same_step = matches!(&act, HitAction::EditStepper(sid) if matches!(self.editing_step, Some((cur, _, _, _)) if cur == *sid));
+        if self.editing_step.is_some() && !same_step {
+            self.commit_active_step();
+        }
+        if !matches!(act, HitAction::ResetDefaults) {
+            self.reset_confirm = false;
+        }
         match act {
             HitAction::Tab(t) => {
                 self.tab = t;
                 self.scroll_y = 0;
                 self.recording = None;
                 self.focused_text = None;
+                self.text_sel_all = false;
+                if t == SettingsTab::DevicesAndLimits || t == SettingsTab::Hotkeys {
+                    self.devices = audio::list_playback_devices().unwrap_or_default();
+                    self.clear_dev_icon_previews();
+                }
             }
             HitAction::Toggle(id) => match id {
                 ToggleId::LaunchAtStartup => self.launch_at_startup = !self.launch_at_startup,
@@ -588,17 +949,36 @@ impl SettingsState {
                 ToggleId::SyncAppVolume => self.draft.sync_app_volume = !self.draft.sync_app_volume,
                 ToggleId::PreventBalance => self.draft.prevent_balance_reset = !self.draft.prevent_balance_reset,
             },
+            HitAction::EditStepper(id) => {
+                self.recording = None;
+                self.focused_text = None;
+                if same_step {
+                    if let Some((_, ref txt, ref mut cur, ref mut sel_all)) = self.editing_step {
+                        *sel_all = false;
+                        *cur = txt.chars().count();
+                    }
+                } else {
+                    let txt = stepper_raw_text(&self.draft, id);
+                    let cur = txt.chars().count();
+                    self.editing_step = Some((id, txt, cur, true));
+                }
+            }
             HitAction::StepField(id, delta) => match id {
-                StepId::VolumeStep => self.draft.volume_step = (self.draft.volume_step as i32 + delta).clamp(1, 20) as u32,
-                StepId::WindowWidth => self.draft.window_width = (self.draft.window_width + delta * 16).clamp(340, 900),
-                StepId::ScreenIndex => self.draft.selected_screen_index = (self.draft.selected_screen_index as i32 + delta).clamp(0, 5) as usize,
-                StepId::OsdVIndent => self.draft.osd_vertical_indent = (self.draft.osd_vertical_indent + delta * 4).clamp(0, 400),
-                StepId::OsdHIndent => self.draft.osd_horizontal_indent = (self.draft.osd_horizontal_indent + delta * 4).clamp(0, 400),
-                StepId::OsdSec => self.draft.osd_display_sec = (self.draft.osd_display_sec as i32 + delta).clamp(1, 15) as u32,
-                StepId::VolumeLimit => self.draft.volume_limit = (self.draft.volume_limit as i32 + delta * 5).clamp(10, 100) as u32,
-                StepId::AgcTargetDb => self.draft.agc_target_db = (self.draft.agc_target_db + delta).clamp(-24, -6),
-                StepId::AgcMaxBoostDb => self.draft.agc_max_boost_db = (self.draft.agc_max_boost_db as i32 + delta).clamp(0, 18) as u32,
-                StepId::AgcMaxCutDb => self.draft.agc_max_cut_db = (self.draft.agc_max_cut_db as i32 + delta).clamp(0, 24) as u32,
+                StepId::VolumeStep => self.draft.volume_step = (self.draft.volume_step as i32 + delta).clamp(MIN_VOLUME_STEP as i32, MAX_VOLUME_STEP as i32) as u32,
+                StepId::WindowWidth => self.draft.window_width = (self.draft.window_width + delta * 16).clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH),
+                StepId::ScreenIndex => self.draft.selected_screen_index = (self.draft.selected_screen_index as i32 + delta).clamp(0, MAX_SCREEN_INDEX as i32) as usize,
+                StepId::OsdVIndent => self.draft.osd_vertical_indent = (self.draft.osd_vertical_indent + delta * 4).clamp(0, MAX_OSD_INDENT),
+                StepId::OsdHIndent => self.draft.osd_horizontal_indent = (self.draft.osd_horizontal_indent + delta * 4).clamp(0, MAX_OSD_INDENT),
+                StepId::OsdSec => self.draft.osd_display_sec = (self.draft.osd_display_sec as i32 + delta).clamp(MIN_OSD_SEC as i32, MAX_OSD_SEC as i32) as u32,
+                StepId::VolumeLimit => self.draft.volume_limit = (self.draft.volume_limit as i32 + delta * 5).clamp(MIN_VOLUME_LIMIT as i32, MAX_VOLUME_LIMIT as i32) as u32,
+                StepId::AgcTargetDb => self.draft.agc_target_db = (self.draft.agc_target_db + delta).clamp(MIN_AGC_DB, MAX_AGC_DB),
+                StepId::AgcMaxBoostDb => self.draft.agc_max_boost_db = (self.draft.agc_max_boost_db as i32 + delta).clamp(MIN_AGC_GAIN_DB as i32, MAX_AGC_GAIN_DB as i32) as u32,
+                StepId::AgcMaxCutDb => self.draft.agc_max_cut_db = (self.draft.agc_max_cut_db as i32 + delta).clamp(MIN_AGC_GAIN_DB as i32, MAX_AGC_CUT_DB as i32) as u32,
+                StepId::AgcAttackMs => self.draft.agc_attack_ms = (self.draft.agc_attack_ms as i32 + delta * 10).clamp(MIN_AGC_TIME_MS as i32, MAX_AGC_TIME_MS as i32) as u32,
+                StepId::AgcReleaseMs => self.draft.agc_release_ms = (self.draft.agc_release_ms as i32 + delta * 50).clamp(MIN_AGC_TIME_MS as i32, MAX_AGC_TIME_MS as i32) as u32,
+                StepId::AgcGateDb => self.draft.agc_gate_db = (self.draft.agc_gate_db + delta * 2).clamp(MIN_AGC_DB, MAX_AGC_DB),
+                StepId::AgcHoldMs => self.draft.agc_hold_ms = (self.draft.agc_hold_ms as i32 + delta * 50).clamp(MIN_AGC_HOLD_MS as i32, MAX_AGC_HOLD_MS as i32) as u32,
+                StepId::AgcReturnMs => self.draft.agc_return_ms = (self.draft.agc_return_ms as i32 + delta * 100).clamp(MIN_AGC_TIME_MS as i32, MAX_AGC_TIME_MS as i32) as u32,
             },
             HitAction::CycleEnum(id) => match id {
                 EnumId::ThemeMode => {
@@ -607,13 +987,21 @@ impl SettingsState {
                         ThemeMode::Light => ThemeMode::Dark,
                         ThemeMode::Dark => ThemeMode::Auto,
                     };
-                    apply_dwm_frame(self.hwnd, effective_is_dark(self.draft.theme_mode));
+                    unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+                    return Some(PostAction::ApplyThemeFrame(effective_is_dark(self.draft.theme_mode)));
                 }
                 EnumId::Language => {
                     self.draft.language = match self.draft.language {
                         AppLang::Ru => AppLang::En,
                         AppLang::En => AppLang::Ru,
                     };
+                    let title = if self.draft.language == AppLang::En {
+                        "volumey-rs Settings"
+                    } else {
+                        "volumey-rs - Настройки"
+                    };
+                    unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+                    return Some(PostAction::SetTitle(title));
                 }
                 EnumId::OsdPosition => {
                     self.draft.osd_position = match self.draft.osd_position {
@@ -634,11 +1022,20 @@ impl SettingsState {
             }
             HitAction::FocusText(tf) => {
                 self.recording = None;
+                let cur_len = match tf {
+                    TextField::SystemSoundsName => self.draft.system_sounds_name.chars().count(),
+                    TextField::MusicAppName => self.draft.music_app_name.chars().count(),
+                };
                 self.focused_text = Some(tf);
+                self.text_cursor = cur_len;
+                self.text_sel_all = false;
+            }
+            HitAction::ResetWindowHeightAuto => {
+                self.draft.window_height = None;
             }
             HitAction::ToggleCycleDevice(idx) => {
                 if let Some(dev) = self.devices.get(idx) {
-                    if let Some(pos) = self.draft.cycle_devices.iter().position(|e| e.id == dev.id) {
+                    if let Some(pos) = self.draft.cycle_devices.iter().position(|e| e.id.eq_ignore_ascii_case(&dev.id)) {
                         self.draft.cycle_devices.remove(pos);
                     } else {
                         self.draft.cycle_devices.push(CycleDeviceEntry {
@@ -648,6 +1045,11 @@ impl SettingsState {
                     }
                 }
             }
+            HitAction::RemoveCycleDevice(pos) => {
+                if pos < self.draft.cycle_devices.len() {
+                    self.draft.cycle_devices.remove(pos);
+                }
+            }
             HitAction::MoveCycleDevice(pos, delta) => {
                 let len = self.draft.cycle_devices.len() as i32;
                 let dst = pos as i32 + delta;
@@ -655,16 +1057,33 @@ impl SettingsState {
                     self.draft.cycle_devices.swap(pos, dst as usize);
                 }
             }
+            HitAction::ScrollBar { .. } => {}
             HitAction::PreviewOsd => {
                 let snap = self.draft.clone();
-                (self.on_preview_osd)(snap);
-                return None;
+                return Some(PostAction::PreviewOsd(self.on_preview_osd, snap));
             }
             HitAction::ResetDefaults => {
-                self.draft = AppConfig::default();
-                self.recording = None;
-                self.focused_text = None;
-                apply_dwm_frame(self.hwnd, effective_is_dark(self.draft.theme_mode));
+                if !self.reset_confirm {
+                    self.reset_confirm = true;
+                } else {
+                    self.reset_confirm = false;
+                    self.draft = AppConfig::default();
+                    self.clear_dev_icon_previews();
+                    self.recording = None;
+                    self.focused_text = None;
+                    self.text_sel_all = false;
+                    self.startup_err = None;
+                    let title = if self.draft.language == AppLang::En {
+                        "volumey-rs Settings"
+                    } else {
+                        "volumey-rs - Настройки"
+                    };
+                    unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+                    return Some(PostAction::ApplyThemeAndTitle(
+                        effective_is_dark(self.draft.theme_mode),
+                        title,
+                    ));
+                }
             }
             HitAction::AddRunningAppHotkey => {
                 return Some(PostAction::PickAppToAdd);
@@ -691,7 +1110,15 @@ impl SettingsState {
                 if self.launch_at_startup != self.initial_launch_at_startup {
                     if let Err(e) = crate::config::set_launch_at_startup(self.launch_at_startup) {
                         crate::config::append_log(&format!("[WARN] set_launch_at_startup: {e}"));
+                        self.startup_err = Some(e);
+                        self.tab = SettingsTab::General;
+                        self.scroll_y = 0;
+                        self.recalc_hover = true;
+                        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+                        return Some(PostAction::SaveAndStay(self.on_save, self.draft.clone()));
                     }
+                    self.initial_launch_at_startup = self.launch_at_startup;
+                    self.startup_err = None;
                 }
                 return Some(PostAction::SaveAndClose(self.on_save, self.draft.clone()));
             }
@@ -711,6 +1138,16 @@ impl SettingsState {
         }
     }
 
+    fn draw_mdl2(hdc: *mut c_void, font_mdl2: *mut c_void, prev_font: *mut c_void, glyph: u16, mut rc: Rect, col: u32) {
+        unsafe {
+            SelectObject(hdc, font_mdl2);
+            SetTextColor(hdc, col);
+            let buf = [glyph];
+            DrawTextW(hdc, buf.as_ptr(), 1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, prev_font);
+        }
+    }
+
     fn paint(&mut self) {
         let mut ps: PaintStruct = unsafe { std::mem::zeroed() };
         let screen_dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
@@ -721,18 +1158,22 @@ impl SettingsState {
 
         let dark = effective_is_dark(self.draft.theme_mode);
         let pal = Palette::for_mode(dark);
-        let s = self.scale();
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
         let sc = |v: i32| ((v as f32) * s).round() as i32;
 
-        unsafe {
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bm = CreateCompatibleBitmap(screen_dc, w, h);
-            let old_bm = SelectObject(mem_dc, bm);
-            SetBkMode(mem_dc, TRANSPARENT_BK);
+        self.gdi.ensure_fonts(dpi, s);
+        let mem_dc = self.gdi.ensure_buf(screen_dc, w, h);
+        let f_title = self.gdi.f_title;
+        let f_body = self.gdi.f_body;
+        let f_bold = self.gdi.f_bold;
+        let f_mdl2 = self.gdi.f_mdl2_sm;
+        let dup_counts = self.collect_hotkey_counts();
+        let now_tick = unsafe { GetTickCount64() };
+        let show_app_hint = now_tick < self.app_pick_hint_until;
 
-            let f_title = CreateFontW(-sc(18), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            let f_body = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            let f_bold = CreateFontW(-sc(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        unsafe {
+            SetBkMode(mem_dc, TRANSPARENT_BK);
             let f_old = SelectObject(mem_dc, f_body);
 
             self.hits.clear();
@@ -797,8 +1238,39 @@ impl SettingsState {
                 tx += tw + sc(8);
             }
 
-            // Content card
+            // Content card + pre-computed scroll range
             let card_rc = Rect { left: sc(20), top: sc(96), right: w - sc(20), bottom: h - sc(64) };
+            let row_h = sc(34);
+            let view_h = (card_rc.bottom - card_rc.top - sc(18)).max(row_h);
+            let unchecked_devs = self
+                .devices
+                .iter()
+                .filter(|d| !self.draft.cycle_devices.iter().any(|e| e.id.eq_ignore_ascii_case(&d.id)))
+                .count();
+            let content_h = match self.tab {
+                SettingsTab::General => 14 * row_h + if self.startup_err.is_some() { row_h } else { 0 } + sc(14),
+                SettingsTab::Hotkeys => {
+                    let banner = if !self.hotkey_failures.is_empty() { row_h + sc(8) } else { 0 };
+                    let hint = if show_app_hint { row_h } else { 0 };
+                    banner + 9 * row_h + sc(6) + row_h + (self.draft.app_hotkeys.len() as i32) * row_h + hint + sc(6) + row_h + (self.draft.device_hotkeys.len() as i32) * 2 * row_h + sc(14)
+                }
+                SettingsTab::Osd => 7 * row_h + sc(22),
+                SettingsTab::DevicesAndLimits => {
+                    13 * row_h
+                        + sc(8)
+                        + row_h
+                        + (self.draft.cycle_devices.len() as i32) * row_h
+                        + (unchecked_devs as i32) * row_h
+                        + (if self.devices.is_empty() && self.draft.cycle_devices.is_empty() { row_h } else { 0 })
+                        + sc(8)
+                        + row_h
+                        + (self.devices.len().max(1) as i32) * row_h
+                        + sc(16)
+                }
+            };
+            self.max_scroll = (content_h - view_h).max(0);
+            self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
+
             if let Some(ref g) = gp {
                 g.fill_round_rect(
                     card_rc.left as f32,
@@ -821,26 +1293,37 @@ impl SettingsState {
 
             SelectObject(mem_dc, f_body);
             let lx = card_rc.left + sc(16);
-            let rx = card_rc.right - sc(16);
-            let mut y = card_rc.top + sc(14) - self.scroll_y;
-            let row_h = sc(34);
+            let rx = card_rc.right - sc(16) - if self.max_scroll > 0 { sc(10) } else { 0 };
+            let mut y = card_rc.top + sc(12) - self.scroll_y;
+            let saved_clip = SaveDC(mem_dc);
+            IntersectClipRect(mem_dc, card_rc.left + 1, card_rc.top + 1, card_rc.right - 1, card_rc.bottom - 1);
+
+            let push_clipped = |hits: &mut Vec<Hit>, rc: Rect, action: HitAction| -> Option<usize> {
+                intersect_rect(rc, card_rc).map(|cr_hit| {
+                    let idx = hits.len();
+                    hits.push(Hit { rc: cr_hit, action });
+                    idx
+                })
+            };
+
+            let row_vis = |yy: i32| yy + row_h > card_rc.top && yy < card_rc.bottom;
 
             let draw_toggle = |hits: &mut Vec<Hit>, y: i32, label: &str, val: bool, id: ToggleId| {
-                if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                if row_vis(y) {
                     let sw_w = sc(44);
                     let sw_h = sc(22);
                     let sx = rx - sw_w;
                     let sy = y + (row_h - sw_h) / 2;
-                    let trc = Rect { left: sx - sc(4), top: y, right: rx, bottom: y + row_h };
-                    let h_idx = hits.len();
-                    let is_hov = hover_idx == Some(h_idx);
-                    let is_prs = pressed_idx == Some(h_idx);
+                    let trc = Rect { left: lx - sc(6), top: y, right: rx + sc(2), bottom: y + row_h };
+                    let h_idx = push_clipped(hits, trc, HitAction::Toggle(id));
+                    let is_hov = h_idx.is_some() && hover_idx == h_idx;
+                    let is_prs = h_idx.is_some() && pressed_idx == h_idx;
                     if (is_hov || is_prs) && gp.is_some() {
                         let g = gp.as_ref().unwrap();
                         let hbg = if is_prs { pal.header_btn_pressed.argb(255) } else { pal.card_hover.argb(255) };
                         let hbc = if is_prs { pal.accent.argb(255) } else { pal.border_hover.argb(255) };
-                        g.fill_round_rect((sx - sc(6)) as f32, (sy - sc(4)) as f32, (sw_w + sc(10)) as f32, (sw_h + sc(8)) as f32, sc(14) as f32, hbg);
-                        g.stroke_round_rect((sx - sc(6)) as f32, (sy - sc(4)) as f32, (sw_w + sc(10)) as f32, (sw_h + sc(8)) as f32, sc(14) as f32, 1.0, hbc);
+                        g.fill_round_rect(trc.left as f32, (y + sc(2)) as f32, (trc.right - trc.left) as f32, (row_h - sc(4)) as f32, sc(6) as f32, hbg);
+                        g.stroke_round_rect(trc.left as f32, (y + sc(2)) as f32, (trc.right - trc.left) as f32, (row_h - sc(4)) as f32, sc(6) as f32, 1.0, hbc);
                     }
                     Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(64), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
                     if let Some(ref g) = gp {
@@ -859,44 +1342,66 @@ impl SettingsState {
                         let kcy = (sy + sw_h / 2) as f32;
                         g.fill_circle(kcx, kcy, if is_hov { sc(9) as f32 } else { sc(8) as f32 }, pal.thumb_ring.argb(255));
                     }
-                    hits.push(Hit { rc: trc, action: HitAction::Toggle(id) });
                 }
             };
 
-            let draw_stepper = |hits: &mut Vec<Hit>, y: i32, label: &str, val_str: &str, id: StepId| {
-                if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
-                    Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(128), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
-                    let b_minus = Rect { left: rx - sc(116), top: y + sc(4), right: rx - sc(86), bottom: y + row_h - sc(4) };
-                    let b_val = Rect { left: rx - sc(84), top: y, right: rx - sc(32), bottom: y + row_h };
-                    let b_plus = Rect { left: rx - sc(30), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                    let m_idx = hits.len();
-                    hits.push(Hit { rc: b_minus, action: HitAction::StepField(id, -1) });
-                    let p_idx = hits.len();
-                    hits.push(Hit { rc: b_plus, action: HitAction::StepField(id, 1) });
+            let draw_stepper = |hits: &mut Vec<Hit>, y: i32, label: &str, val_str: &str, id: StepId, editing_step: Option<&(StepId, String, usize, bool)>| {
+                if row_vis(y) {
+                    Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(144), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                    let b_minus = Rect { left: rx - sc(136), top: y + sc(4), right: rx - sc(108), bottom: y + row_h - sc(4) };
+                    let b_val = Rect { left: rx - sc(104), top: y + sc(4), right: rx - sc(32), bottom: y + row_h - sc(4) };
+                    let b_plus = Rect { left: rx - sc(28), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
+                    let m_idx = push_clipped(hits, b_minus, HitAction::StepField(id, -1));
+                    let v_idx = push_clipped(hits, b_val, HitAction::EditStepper(id));
+                    let p_idx = push_clipped(hits, b_plus, HitAction::StepField(id, 1));
+                    let active_edit = editing_step.filter(|(eid, _, _, _)| *eid == id);
+                    let v_hov = v_idx.is_some() && hover_idx == v_idx;
                     if let Some(ref g) = gp {
                         for (rc_b, idx_b) in [(b_minus, m_idx), (b_plus, p_idx)] {
-                            let hov = hover_idx == Some(idx_b);
-                            let prs = pressed_idx == Some(idx_b);
+                            let hov = idx_b.is_some() && hover_idx == idx_b;
+                            let prs = idx_b.is_some() && pressed_idx == idx_b;
                             let bg = if prs { pal.header_btn_pressed.argb(255) } else if hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
                             let bc = if prs { pal.accent.argb(255) } else if hov { pal.border_hover.argb(255) } else { pal.border.argb(255) };
                             g.fill_round_rect(rc_b.left as f32, rc_b.top as f32, (rc_b.right - rc_b.left) as f32, (rc_b.bottom - rc_b.top) as f32, sc(5) as f32, bg);
                             g.stroke_round_rect(rc_b.left as f32, rc_b.top as f32, (rc_b.right - rc_b.left) as f32, (rc_b.bottom - rc_b.top) as f32, sc(5) as f32, if hov || prs { 1.2 } else { 1.0 }, bc);
                         }
+                        if let Some((_, _, _, sel_all)) = active_edit {
+                            g.fill_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, pal.bg.argb(255));
+                            if *sel_all {
+                                g.fill_round_rect((b_val.left + 2) as f32, (b_val.top + 2) as f32, (b_val.right - b_val.left - 4) as f32, (b_val.bottom - b_val.top - 4) as f32, sc(4) as f32, pal.accent_soft.argb(255));
+                            }
+                            g.stroke_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, 1.3, pal.accent.argb(255));
+                        } else if v_hov {
+                            g.fill_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, pal.header_btn_hover.argb(220));
+                            g.stroke_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, 1.1, pal.border_hover.argb(255));
+                        } else {
+                            g.fill_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, pal.header_btn_bg.argb(120));
+                            g.stroke_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, 0.9, pal.border.argb(150));
+                        }
                     }
                     Self::draw_text(mem_dc, "-", b_minus, pal.text.colorref(), DT_CENTER);
-                    Self::draw_text(mem_dc, val_str, b_val, pal.text.colorref(), DT_CENTER);
                     Self::draw_text(mem_dc, "+", b_plus, pal.text.colorref(), DT_CENTER);
+                    let disp = active_edit.map(|(_, txt, _, _)| txt.as_str()).unwrap_or(val_str);
+                    Self::draw_text(mem_dc, disp, b_val, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
+                    if let Some((_, txt, cur, false)) = active_edit {
+                        if let Some(ref g) = gp {
+                            let full_w = measure_text_width(mem_dc, txt);
+                            let pref_w = measure_text_width(mem_dc, &txt[..byte_idx_at(txt, *cur)]);
+                            let start_x = b_val.left + ((b_val.right - b_val.left - full_w).max(0) / 2);
+                            let cx = (start_x + pref_w).clamp(b_val.left + 2, b_val.right - 2) as f32;
+                            g.stroke_line(cx, (b_val.top + sc(5)) as f32, cx, (b_val.bottom - sc(5)) as f32, 1.2, pal.accent_text.argb(255));
+                        }
+                    }
                 }
             };
 
             let draw_enum = |hits: &mut Vec<Hit>, y: i32, label: &str, val_str: &str, id: EnumId| {
-                if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                if row_vis(y) {
                     Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(160), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
                     let brc = Rect { left: rx - sc(150), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                    let h_idx = hits.len();
-                    hits.push(Hit { rc: brc, action: HitAction::CycleEnum(id) });
-                    let hov = hover_idx == Some(h_idx);
-                    let prs = pressed_idx == Some(h_idx);
+                    let h_idx = push_clipped(hits, brc, HitAction::CycleEnum(id));
+                    let hov = h_idx.is_some() && hover_idx == h_idx;
+                    let prs = h_idx.is_some() && pressed_idx == h_idx;
                     if let Some(ref g) = gp {
                         let bg = if prs { pal.header_btn_pressed.argb(255) } else if hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
                         let bc = if prs { pal.accent.argb(255) } else if hov { pal.border_hover.argb(255) } else { pal.border.argb(255) };
@@ -907,26 +1412,83 @@ impl SettingsState {
                 }
             };
 
-            let draw_text_input = |hits: &mut Vec<Hit>, y: i32, label: &str, val: &str, focused: bool, tf: TextField| {
-                if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+            let draw_text_input = |hits: &mut Vec<Hit>, y: i32, label: &str, val: &str, focused: bool, cur: usize, sel_all: bool, tf: TextField| {
+                if row_vis(y) {
                     Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(200), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
                     let brc = Rect { left: rx - sc(190), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                    let h_idx = hits.len();
-                    hits.push(Hit { rc: brc, action: HitAction::FocusText(tf) });
-                    let hov = hover_idx == Some(h_idx);
+                    let h_idx = push_clipped(hits, brc, HitAction::FocusText(tf));
+                    let hov = h_idx.is_some() && hover_idx == h_idx;
                     if let Some(ref g) = gp {
                         g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, pal.bg.argb(255));
+                        if focused && sel_all && !val.is_empty() {
+                            g.fill_round_rect((brc.left + 2) as f32, (brc.top + 2) as f32, (brc.right - brc.left - 4) as f32, (brc.bottom - brc.top - 4) as f32, sc(4) as f32, pal.accent_soft.argb(255));
+                        }
                         let bcol = if focused { pal.accent.argb(255) } else if hov { pal.border_hover.argb(255) } else { pal.border.argb(255) };
                         g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if focused || hov { 1.3 } else { 1.1 }, bcol);
                     }
-                    let disp = if val.is_empty() && !focused { "(default)" } else { val };
+                    let disp = if val.is_empty() && !focused {
+                        tr("(по умолчанию)", "(default)")
+                    } else {
+                        val
+                    };
                     let tcol = if val.is_empty() && !focused { pal.text_dim.colorref() } else { pal.text.colorref() };
-                    Self::draw_text(mem_dc, disp, Rect { left: brc.left + sc(8), top: brc.top, right: brc.right - sc(6), bottom: brc.bottom }, tcol, DT_LEFT | DT_END_ELLIPSIS);
+                    let inner_x = brc.left + sc(8);
+                    let inner_r = brc.right - sc(6);
+                    let avail_w = (inner_r - inner_x).max(sc(20));
+                    if focused && !val.is_empty() {
+                        let cur_clamped = cur.min(val.chars().count());
+                        let mut start_ch = 0usize;
+                        let cur_b = byte_idx_at(val, cur_clamped);
+                        while start_ch < cur_clamped
+                            && measure_text_width(mem_dc, &val[byte_idx_at(val, start_ch)..cur_b]) > avail_w - sc(2)
+                        {
+                            start_ch += 1;
+                        }
+                        let start_b = byte_idx_at(val, start_ch);
+                        Self::draw_text(
+                            mem_dc,
+                            &val[start_b..],
+                            Rect { left: inner_x, top: brc.top, right: inner_r, bottom: brc.bottom },
+                            tcol,
+                            DT_LEFT | DT_NOPREFIX,
+                        );
+                        if !sel_all {
+                            if let Some(ref g) = gp {
+                                let pref_w = measure_text_width(mem_dc, &val[start_b..cur_b]);
+                                let cx = (inner_x + pref_w).clamp(inner_x, inner_r) as f32;
+                                g.stroke_line(cx, (brc.top + sc(5)) as f32, cx, (brc.bottom - sc(5)) as f32, 1.2, pal.accent_text.argb(255));
+                            }
+                        }
+                    } else {
+                        Self::draw_text(
+                            mem_dc,
+                            disp,
+                            Rect { left: inner_x, top: brc.top, right: inner_r, bottom: brc.bottom },
+                            tcol,
+                            DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        if focused && !sel_all {
+                            if let Some(ref g) = gp {
+                                let cx = inner_x as f32;
+                                g.stroke_line(cx, (brc.top + sc(5)) as f32, cx, (brc.bottom - sc(5)) as f32, 1.2, pal.accent_text.argb(255));
+                            }
+                        }
+                    }
                 }
             };
 
             match self.tab {
                 SettingsTab::General => {
+                    if let Some(ref err_txt) = self.startup_err {
+                        if row_vis(y) {
+                            if let Some(ref g) = gp {
+                                g.fill_round_rect(lx as f32, (y + sc(2)) as f32, (rx - lx) as f32, (row_h - sc(4)) as f32, sc(5) as f32, pal.danger_bg.argb(255));
+                            }
+                            let msg = format!("{}: {err_txt}", tr("Ошибка автозапуска", "Startup error"));
+                            Self::draw_text(mem_dc, &msg, Rect { left: lx + sc(8), top: y, right: rx - sc(8), bottom: y + row_h }, pal.danger.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                        }
+                        y += row_h;
+                    }
                     let theme_label = match self.draft.theme_mode {
                         ThemeMode::Auto => tr("Авто (Windows)", "Auto (Windows)"),
                         ThemeMode::Light => tr("Светлая", "Light"),
@@ -936,7 +1498,7 @@ impl SettingsState {
                     y += row_h;
                     draw_enum(&mut self.hits, y, tr("Язык интерфейса", "Language"), if is_en_local { "English" } else { "Русский" }, EnumId::Language);
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Шаг громкости (%)", "Volume step (%)"), &format!("{}%", self.draft.volume_step), StepId::VolumeStep);
+                    draw_stepper(&mut self.hits, y, tr("Шаг громкости (%)", "Volume step (%)"), &format!("{}%", self.draft.volume_step), StepId::VolumeStep, self.editing_step.as_ref());
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Запускать с Windows", "Launch at Windows startup"), self.launch_at_startup, ToggleId::LaunchAtStartup);
                     y += row_h;
@@ -952,13 +1514,48 @@ impl SettingsState {
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Запоминать позицию окна", "Remember window position"), self.draft.remember_last_position, ToggleId::RememberPos);
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Ширина окна (px)", "Window width (px)"), &format!("{}", self.draft.window_width), StepId::WindowWidth);
+                    draw_stepper(&mut self.hits, y, tr("Ширина окна (px)", "Window width (px)"), &format!("{}", self.draft.window_width), StepId::WindowWidth, self.editing_step.as_ref());
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Индекс монитора", "Screen index"), &format!("{}", self.draft.selected_screen_index), StepId::ScreenIndex);
+                    if row_vis(y) {
+                        let cur_h = match self.draft.window_height {
+                            Some(vh) => format!("{vh} px"),
+                            None => tr("Авто", "Auto").to_string(),
+                        };
+                        Self::draw_text(
+                            mem_dc,
+                            &format!("{}: {cur_h}", tr("Высота окна", "Window height")),
+                            Rect { left: lx, top: y, right: rx - sc(130), bottom: y + row_h },
+                            pal.text.colorref(),
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                        if self.draft.window_height.is_some() {
+                            let brc = Rect { left: rx - sc(120), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
+                            let b_idx = push_clipped(&mut self.hits, brc, HitAction::ResetWindowHeightAuto);
+                            let hov = b_idx.is_some() && hover_idx == b_idx;
+                            if let Some(ref g) = gp {
+                                g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) });
+                                g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, 1.0, if hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                            }
+                            Self::draw_text(mem_dc, tr("Сброс в Авто", "Reset to Auto"), brc, pal.text.colorref(), DT_CENTER);
+                        }
+                    }
                     y += row_h;
-                    draw_text_input(&mut self.hits, y, tr("Имя системных звуков", "System sounds label"), &self.draft.system_sounds_name, self.focused_text == Some(TextField::SystemSoundsName), TextField::SystemSoundsName);
+                    draw_stepper(&mut self.hits, y, tr("Индекс монитора", "Screen index"), &format!("{}", self.draft.selected_screen_index), StepId::ScreenIndex, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_text_input(&mut self.hits, y, tr("Имя системных звуков", "System sounds label"), &self.draft.system_sounds_name, self.focused_text == Some(TextField::SystemSoundsName), self.text_cursor, self.text_sel_all, TextField::SystemSoundsName);
                 }
                 SettingsTab::Hotkeys => {
+                    if !self.hotkey_failures.is_empty() {
+                        if row_vis(y) {
+                            let brc = Rect { left: lx, top: y + sc(2), right: rx, bottom: y + row_h - sc(2) };
+                            if let Some(ref g) = gp {
+                                g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, pal.danger_bg.argb(255));
+                            }
+                            let msg = format!("{}: {}", tr("Конфликт регистрации", "Registration conflicts"), self.hotkey_failures.join(" | "));
+                            Self::draw_text(mem_dc, &msg, Rect { left: brc.left + sc(8), top: brc.top, right: brc.right - sc(8), bottom: brc.bottom }, pal.danger.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                        }
+                        y += row_h + sc(8);
+                    }
                     let rows = [
                         (HotkeySlot::CycleDevices, tr("Цикл устройств", "Cycle devices")),
                         (HotkeySlot::OpenMixer, tr("Открыть микшер", "Open mixer")),
@@ -971,207 +1568,231 @@ impl SettingsState {
                         (HotkeySlot::AgcToggle, tr("Выравнивание звука (дБ)", "Toggle Auto-Leveler (dB)")),
                     ];
                     for (slot, label) in rows {
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        if row_vis(y) {
                             Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(220), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
                             let active = self.recording.as_ref() == Some(&slot);
+                            let raw_v = self.get_slot_str(&slot);
+                            let is_dup = Self::is_hotkey_dup(&dup_counts, raw_v);
                             let cur = if active {
-                                tr("Нажмите клавиши...", "Press keys...").to_string()
+                                tr("Нажмите (Del=очистить)...", "Press keys (Del=clear)...").to_string()
+                            } else if raw_v.is_empty() {
+                                tr("(не задано)", "(none)").to_string()
                             } else {
-                                let v = self.get_slot_str(&slot);
-                                if v.is_empty() { tr("(не задано)", "(none)").to_string() } else { v.to_string() }
+                                raw_v.to_string()
                             };
                             let brc = Rect { left: rx - sc(210), top: y + sc(4), right: rx - sc(38), bottom: y + row_h - sc(4) };
                             let crc = Rect { left: rx - sc(32), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                            let b_idx = self.hits.len();
-                            self.hits.push(Hit { rc: brc, action: HitAction::CaptureHotkey(slot.clone()) });
-                            let c_idx = self.hits.len();
-                            self.hits.push(Hit { rc: crc, action: HitAction::ClearHotkey(slot) });
-                            let b_hov = hover_idx == Some(b_idx);
-                            let b_prs = pressed_idx == Some(b_idx);
-                            let c_hov = hover_idx == Some(c_idx);
+                            let b_idx = push_clipped(&mut self.hits, brc, HitAction::CaptureHotkey(slot.clone()));
+                            let c_idx = push_clipped(&mut self.hits, crc, HitAction::ClearHotkey(slot));
+                            let b_hov = b_idx.is_some() && hover_idx == b_idx;
+                            let b_prs = b_idx.is_some() && pressed_idx == b_idx;
+                            let c_hov = c_idx.is_some() && hover_idx == c_idx;
                             if let Some(ref g) = gp {
-                                let bg = if active { pal.accent_soft.argb(255) } else if b_prs { pal.header_btn_pressed.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
-                                let bc = if active || b_prs { pal.accent.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) };
+                                let bg = if active { pal.accent_soft.argb(255) } else if is_dup { pal.danger_bg.argb(255) } else if b_prs { pal.header_btn_pressed.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                let bc = if active || b_prs { pal.accent.argb(255) } else if is_dup { pal.danger.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) };
                                 g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
-                                g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || b_hov || b_prs { 1.3 } else { 1.0 }, bc);
+                                g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || is_dup || b_hov || b_prs { 1.3 } else { 1.0 }, bc);
                                 g.fill_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
                                 if c_hov {
                                     g.stroke_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
                                 }
                             }
-                            Self::draw_text(mem_dc, &cur, brc, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
-                            Self::draw_text(mem_dc, "x", crc, pal.danger.colorref(), DT_CENTER);
+                            Self::draw_text(mem_dc, &cur, brc, if is_dup { pal.danger.colorref() } else { pal.text.colorref() }, DT_CENTER | DT_END_ELLIPSIS);
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, crc, pal.danger.colorref());
                         }
                         y += row_h;
                     }
-                    // Per-app hotkeys
+                    // Per-app hotkeys (dynamic responsive slot widths - never overlap del_rc)
                     y += sc(6);
-                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                    if row_vis(y) {
                         SelectObject(mem_dc, f_bold);
                         Self::draw_text(mem_dc, tr("Хоткеи для приложений", "Per-app hotkeys"), Rect { left: lx, top: y, right: rx - sc(130), bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
                         let add_rc = Rect { left: rx - sc(124), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                        let add_idx = self.hits.len();
-                        self.hits.push(Hit { rc: add_rc, action: HitAction::AddRunningAppHotkey });
-                        let add_hov = hover_idx == Some(add_idx);
+                        let add_idx = push_clipped(&mut self.hits, add_rc, HitAction::AddRunningAppHotkey);
+                        let add_hov = add_idx.is_some() && hover_idx == add_idx;
                         if let Some(ref g) = gp {
                             g.fill_round_rect(add_rc.left as f32, add_rc.top as f32, (add_rc.right - add_rc.left) as f32, (add_rc.bottom - add_rc.top) as f32, sc(5) as f32, if add_hov { pal.card_selected_hover.argb(255) } else { pal.accent_soft.argb(255) });
                             if add_hov {
                                 g.stroke_round_rect(add_rc.left as f32, add_rc.top as f32, (add_rc.right - add_rc.left) as f32, (add_rc.bottom - add_rc.top) as f32, sc(5) as f32, 1.2, pal.accent.argb(255));
                             }
                         }
-                        Self::draw_text(mem_dc, tr("+ Добавить", "+ Add app"), add_rc, pal.accent.colorref(), DT_CENTER);
+                        Self::draw_text(mem_dc, tr("+ Добавить", "+ Add app"), add_rc, pal.accent_text.colorref(), DT_CENTER);
                         SelectObject(mem_dc, f_body);
                     }
                     y += row_h;
-                    let app_count = self.draft.app_hotkeys.len();
-                    for i in 0..app_count {
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
-                            let label = self.draft.app_hotkeys[i].label.clone();
-                            Self::draw_text(mem_dc, &label, Rect { left: lx, top: y, right: lx + sc(130), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
-                            let mut bx = lx + sc(138);
-                            for (slot, short_hint) in [
-                                (HotkeySlot::AppUp(i), "+"),
-                                (HotkeySlot::AppDown(i), "-"),
-                                (HotkeySlot::AppMute(i), "M"),
-                            ] {
-                                let brc = Rect { left: bx, top: y + sc(5), right: bx + sc(96), bottom: y + row_h - sc(5) };
-                                let crc = Rect { left: bx + sc(98), top: y + sc(5), right: bx + sc(116), bottom: y + row_h - sc(5) };
-                                let active = self.recording.as_ref() == Some(&slot);
-                                let v = self.get_slot_str(&slot);
-                                let disp = if active { "...".to_string() } else if v.is_empty() { short_hint.to_string() } else { v.to_string() };
-                                let b_idx = self.hits.len();
-                                self.hits.push(Hit { rc: brc, action: HitAction::CaptureHotkey(slot.clone()) });
-                                let c_idx = self.hits.len();
-                                self.hits.push(Hit { rc: crc, action: HitAction::ClearHotkey(slot) });
-                                let b_hov = hover_idx == Some(b_idx);
-                                let c_hov = hover_idx == Some(c_idx);
-                                if let Some(ref g) = gp {
-                                    let bg = if active { pal.accent_soft.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
-                                    g.fill_round_rect(brc.left as f32, brc.top as f32, sc(96) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
-                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, sc(96) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
-                                    g.fill_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
-                                    if c_hov {
-                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
-                                    }
-                                }
-                                Self::draw_text(mem_dc, &disp, brc, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
-                                Self::draw_text(mem_dc, "x", crc, pal.danger.colorref(), DT_CENTER);
-                                bx += sc(122);
-                            }
-                            let del_rc = Rect { left: rx - sc(28), top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
-                            let d_idx = self.hits.len();
-                            self.hits.push(Hit { rc: del_rc, action: HitAction::RemoveAppHotkey(i) });
-                            let d_hov = hover_idx == Some(d_idx);
-                            if let Some(ref g) = gp {
-                                g.fill_round_rect(del_rc.left as f32, del_rc.top as f32, sc(28) as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, if d_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
-                                if d_hov {
-                                    g.stroke_round_rect(del_rc.left as f32, del_rc.top as f32, sc(28) as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
-                                }
-                            }
-                            Self::draw_text(mem_dc, "x", del_rc, pal.danger.colorref(), DT_CENTER);
+                    if show_app_hint {
+                        if row_vis(y) {
+                            Self::draw_text(
+                                mem_dc,
+                                tr("Нет запущенных приложений со звуком", "No running apps with audio sessions"),
+                                Rect { left: lx, top: y, right: rx, bottom: y + row_h },
+                                pal.warning_text.colorref(),
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
                         }
                         y += row_h;
                     }
-                    // Per-device hotkeys
+                    let app_count = self.draft.app_hotkeys.len();
+                    let app_lbl_w = sc(116);
+                    let del_w = sc(26);
+                    let app_slots_left = lx + app_lbl_w + sc(8);
+                    let app_slots_right = rx - del_w - sc(8);
+                    let app_pair_w = ((app_slots_right - app_slots_left).max(180)) / 3;
+                    let clr_w = sc(18);
+                    let app_btn_w = (app_pair_w - clr_w - sc(6)).max(sc(42));
+                    for i in 0..app_count {
+                        if row_vis(y) {
+                            let label = self.draft.app_hotkeys[i].label.clone();
+                            Self::draw_text(mem_dc, &label, Rect { left: lx, top: y, right: lx + app_lbl_w, bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                            for (si, (slot, short_hint)) in [
+                                (HotkeySlot::AppUp(i), "+"),
+                                (HotkeySlot::AppDown(i), "-"),
+                                (HotkeySlot::AppMute(i), "M"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let bx = app_slots_left + (si as i32) * app_pair_w;
+                                let brc = Rect { left: bx, top: y + sc(5), right: bx + app_btn_w, bottom: y + row_h - sc(5) };
+                                let crc = Rect { left: brc.right + sc(2), top: y + sc(5), right: brc.right + sc(2) + clr_w, bottom: y + row_h - sc(5) };
+                                let active = self.recording.as_ref() == Some(&slot);
+                                let v = self.get_slot_str(&slot);
+                                let is_dup = Self::is_hotkey_dup(&dup_counts, v);
+                                let disp = if active { "...".to_string() } else if v.is_empty() { short_hint.to_string() } else { v.to_string() };
+                                let b_idx = push_clipped(&mut self.hits, brc, HitAction::CaptureHotkey(slot.clone()));
+                                let c_idx = push_clipped(&mut self.hits, crc, HitAction::ClearHotkey(slot));
+                                let b_hov = b_idx.is_some() && hover_idx == b_idx;
+                                let c_hov = c_idx.is_some() && hover_idx == c_idx;
+                                if let Some(ref g) = gp {
+                                    let bg = if active { pal.accent_soft.argb(255) } else if is_dup { pal.danger_bg.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                    g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || is_dup || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if is_dup { pal.danger.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                                    g.fill_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                    if c_hov {
+                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                    }
+                                }
+                                Self::draw_text(mem_dc, &disp, brc, if is_dup { pal.danger.colorref() } else { pal.text.colorref() }, DT_CENTER | DT_END_ELLIPSIS);
+                                Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, crc, pal.danger.colorref());
+                            }
+                            let del_rc = Rect { left: rx - del_w, top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
+                            let d_idx = push_clipped(&mut self.hits, del_rc, HitAction::RemoveAppHotkey(i));
+                            let d_hov = d_idx.is_some() && hover_idx == d_idx;
+                            if let Some(ref g) = gp {
+                                g.fill_round_rect(del_rc.left as f32, del_rc.top as f32, del_w as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, if d_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                if d_hov {
+                                    g.stroke_round_rect(del_rc.left as f32, del_rc.top as f32, del_w as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                }
+                            }
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, del_rc, pal.danger.colorref());
+                        }
+                        y += row_h;
+                    }
+                    // Per-device hotkeys (dynamic responsive slot widths)
                     y += sc(6);
-                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                    if row_vis(y) {
                         SelectObject(mem_dc, f_bold);
                         Self::draw_text(mem_dc, tr("Хоткеи для устройств", "Per-device hotkeys"), Rect { left: lx, top: y, right: rx - sc(130), bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
                         if self.devices.iter().any(|d| {
-                            !self.draft.device_hotkeys.iter().any(|h| h.target_key == d.id)
+                            !self.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(&d.id))
                         }) {
                             let add_rc = Rect { left: rx - sc(124), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                            let add_idx = self.hits.len();
-                            self.hits.push(Hit { rc: add_rc, action: HitAction::AddDeviceHotkeyPicker });
-                            let add_hov = hover_idx == Some(add_idx);
+                            let add_idx = push_clipped(&mut self.hits, add_rc, HitAction::AddDeviceHotkeyPicker);
+                            let add_hov = add_idx.is_some() && hover_idx == add_idx;
                             if let Some(ref g) = gp {
                                 g.fill_round_rect(add_rc.left as f32, add_rc.top as f32, (add_rc.right - add_rc.left) as f32, (add_rc.bottom - add_rc.top) as f32, sc(5) as f32, if add_hov { pal.card_selected_hover.argb(255) } else { pal.accent_soft.argb(255) });
                                 if add_hov {
                                     g.stroke_round_rect(add_rc.left as f32, add_rc.top as f32, (add_rc.right - add_rc.left) as f32, (add_rc.bottom - add_rc.top) as f32, sc(5) as f32, 1.2, pal.accent.argb(255));
                                 }
                             }
-                            Self::draw_text(mem_dc, tr("+ Добавить", "+ Add dev"), add_rc, pal.accent.colorref(), DT_CENTER);
+                            Self::draw_text(mem_dc, tr("+ Добавить", "+ Add dev"), add_rc, pal.accent_text.colorref(), DT_CENTER);
                         }
                         SelectObject(mem_dc, f_body);
                     }
                     y += row_h;
                     let dev_hk_count = self.draft.device_hotkeys.len();
+                    let dev_lbl_w = sc(140);
+                    let dev_slots_left = lx + dev_lbl_w + sc(8);
+                    let dev_slots_right = rx - del_w - sc(8);
+                    let dev_pair_w = ((dev_slots_right - dev_slots_left).max(160)) / 2;
+                    let dev_btn_w = (dev_pair_w - clr_w - sc(8)).max(sc(60));
                     for i in 0..dev_hk_count {
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        if row_vis(y) {
                             let label = self.draft.device_hotkeys[i].label.clone();
-                            Self::draw_text(mem_dc, &label, Rect { left: lx, top: y, right: lx + sc(160), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
-                            let mut bx = lx + sc(168);
-                            for (slot, hint) in [
+                            Self::draw_text(mem_dc, &label, Rect { left: lx, top: y, right: lx + dev_lbl_w, bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                            for (si, (slot, hint)) in [
                                 (HotkeySlot::DevActivate(i), tr("Выбрать", "Activate")),
                                 (HotkeySlot::DevMute(i), "Mute"),
-                            ] {
-                                let brc = Rect { left: bx, top: y + sc(5), right: bx + sc(128), bottom: y + row_h - sc(5) };
-                                let crc = Rect { left: bx + sc(130), top: y + sc(5), right: bx + sc(148), bottom: y + row_h - sc(5) };
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let bx = dev_slots_left + (si as i32) * dev_pair_w;
+                                let brc = Rect { left: bx, top: y + sc(5), right: bx + dev_btn_w, bottom: y + row_h - sc(5) };
+                                let crc = Rect { left: brc.right + sc(2), top: y + sc(5), right: brc.right + sc(2) + clr_w, bottom: y + row_h - sc(5) };
                                 let v = self.get_slot_str(&slot);
+                                let is_dup = Self::is_hotkey_dup(&dup_counts, v);
                                 let disp = if self.recording.as_ref() == Some(&slot) { "...".to_string() } else if v.is_empty() { hint.to_string() } else { v.to_string() };
                                 let active = self.recording.as_ref() == Some(&slot);
-                                let b_idx = self.hits.len();
-                                self.hits.push(Hit { rc: brc, action: HitAction::CaptureHotkey(slot.clone()) });
-                                let c_idx = self.hits.len();
-                                self.hits.push(Hit { rc: crc, action: HitAction::ClearHotkey(slot) });
-                                let b_hov = hover_idx == Some(b_idx);
-                                let c_hov = hover_idx == Some(c_idx);
+                                let b_idx = push_clipped(&mut self.hits, brc, HitAction::CaptureHotkey(slot.clone()));
+                                let c_idx = push_clipped(&mut self.hits, crc, HitAction::ClearHotkey(slot));
+                                let b_hov = b_idx.is_some() && hover_idx == b_idx;
+                                let c_hov = c_idx.is_some() && hover_idx == c_idx;
                                 if let Some(ref g) = gp {
-                                    let bg = if active { pal.accent_soft.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
-                                    g.fill_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
-                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
-                                    g.fill_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                    let bg = if active { pal.accent_soft.argb(255) } else if is_dup { pal.danger_bg.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                    g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || is_dup || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if is_dup { pal.danger.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                                    g.fill_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
                                     if c_hov {
-                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
                                     }
                                 }
-                                Self::draw_text(mem_dc, &disp, brc, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
-                                Self::draw_text(mem_dc, "x", crc, pal.danger.colorref(), DT_CENTER);
-                                bx += sc(156);
+                                Self::draw_text(mem_dc, &disp, brc, if is_dup { pal.danger.colorref() } else { pal.text.colorref() }, DT_CENTER | DT_END_ELLIPSIS);
+                                Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, crc, pal.danger.colorref());
                             }
-                            let del_rc = Rect { left: rx - sc(28), top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
-                            let d_idx = self.hits.len();
-                            self.hits.push(Hit { rc: del_rc, action: HitAction::RemoveDeviceHotkey(i) });
-                            let d_hov = hover_idx == Some(d_idx);
+                            let del_rc = Rect { left: rx - del_w, top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
+                            let d_idx = push_clipped(&mut self.hits, del_rc, HitAction::RemoveDeviceHotkey(i));
+                            let d_hov = d_idx.is_some() && hover_idx == d_idx;
                             if let Some(ref g) = gp {
-                                g.fill_round_rect(del_rc.left as f32, del_rc.top as f32, sc(28) as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, if d_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                g.fill_round_rect(del_rc.left as f32, del_rc.top as f32, del_w as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, if d_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
                                 if d_hov {
-                                    g.stroke_round_rect(del_rc.left as f32, del_rc.top as f32, sc(28) as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                    g.stroke_round_rect(del_rc.left as f32, del_rc.top as f32, del_w as f32, (del_rc.bottom - del_rc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
                                 }
                             }
-                            Self::draw_text(mem_dc, "x", del_rc, pal.danger.colorref(), DT_CENTER);
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, del_rc, pal.danger.colorref());
                         }
                         y += row_h;
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
-                            Self::draw_text(mem_dc, tr("  Громкость +/-", "  Volume +/-"), Rect { left: lx, top: y, right: lx + sc(160), bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT | DT_END_ELLIPSIS);
-                            let mut bx = lx + sc(168);
-                            for (slot, hint) in [
+                        if row_vis(y) {
+                            Self::draw_text(mem_dc, tr("  Громкость +/-", "  Volume +/-"), Rect { left: lx, top: y, right: lx + dev_lbl_w, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                            for (si, (slot, hint)) in [
                                 (HotkeySlot::DevUp(i), "+"),
                                 (HotkeySlot::DevDown(i), "-"),
-                            ] {
-                                let brc = Rect { left: bx, top: y + sc(5), right: bx + sc(128), bottom: y + row_h - sc(5) };
-                                let crc = Rect { left: bx + sc(130), top: y + sc(5), right: bx + sc(148), bottom: y + row_h - sc(5) };
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let bx = dev_slots_left + (si as i32) * dev_pair_w;
+                                let brc = Rect { left: bx, top: y + sc(5), right: bx + dev_btn_w, bottom: y + row_h - sc(5) };
+                                let crc = Rect { left: brc.right + sc(2), top: y + sc(5), right: brc.right + sc(2) + clr_w, bottom: y + row_h - sc(5) };
                                 let v = self.get_slot_str(&slot);
+                                let is_dup = Self::is_hotkey_dup(&dup_counts, v);
                                 let disp = if self.recording.as_ref() == Some(&slot) { "...".to_string() } else if v.is_empty() { hint.to_string() } else { v.to_string() };
                                 let active = self.recording.as_ref() == Some(&slot);
-                                let b_idx = self.hits.len();
-                                self.hits.push(Hit { rc: brc, action: HitAction::CaptureHotkey(slot.clone()) });
-                                let c_idx = self.hits.len();
-                                self.hits.push(Hit { rc: crc, action: HitAction::ClearHotkey(slot) });
-                                let b_hov = hover_idx == Some(b_idx);
-                                let c_hov = hover_idx == Some(c_idx);
+                                let b_idx = push_clipped(&mut self.hits, brc, HitAction::CaptureHotkey(slot.clone()));
+                                let c_idx = push_clipped(&mut self.hits, crc, HitAction::ClearHotkey(slot));
+                                let b_hov = b_idx.is_some() && hover_idx == b_idx;
+                                let c_hov = c_idx.is_some() && hover_idx == c_idx;
                                 if let Some(ref g) = gp {
-                                    let bg = if active { pal.accent_soft.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
-                                    g.fill_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
-                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, sc(128) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
-                                    g.fill_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
+                                    let bg = if active { pal.accent_soft.argb(255) } else if is_dup { pal.danger_bg.argb(255) } else if b_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                                    g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if active || is_dup || b_hov { 1.2 } else { 1.0 }, if active { pal.accent.argb(255) } else if is_dup { pal.danger.argb(255) } else if b_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                                    g.fill_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, if c_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) });
                                     if c_hov {
-                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, sc(18) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
+                                        g.stroke_round_rect(crc.left as f32, crc.top as f32, (crc.right - crc.left) as f32, (crc.bottom - crc.top) as f32, sc(5) as f32, 1.2, pal.danger.argb(255));
                                     }
                                 }
-                                Self::draw_text(mem_dc, &disp, brc, pal.text.colorref(), DT_CENTER | DT_END_ELLIPSIS);
-                                Self::draw_text(mem_dc, "x", crc, pal.danger.colorref(), DT_CENTER);
-                                bx += sc(156);
+                                Self::draw_text(mem_dc, &disp, brc, if is_dup { pal.danger.colorref() } else { pal.text.colorref() }, DT_CENTER | DT_END_ELLIPSIS);
+                                Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, crc, pal.danger.colorref());
                             }
                         }
                         y += row_h;
@@ -1188,75 +1809,99 @@ impl SettingsState {
                     };
                     draw_enum(&mut self.hits, y, tr("Позиция OSD", "OSD position"), pos_lbl, EnumId::OsdPosition);
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Отступ по вертикали (px)", "Vertical indent (px)"), &format!("{}px", self.draft.osd_vertical_indent), StepId::OsdVIndent);
+                    draw_stepper(&mut self.hits, y, tr("Отступ по вертикали (px)", "Vertical indent (px)"), &format!("{} px", self.draft.osd_vertical_indent), StepId::OsdVIndent, self.editing_step.as_ref());
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Отступ по горизонтали (px)", "Horizontal indent (px)"), &format!("{}px", self.draft.osd_horizontal_indent), StepId::OsdHIndent);
+                    draw_stepper(&mut self.hits, y, tr("Отступ по горизонтали (px)", "Horizontal indent (px)"), &format!("{} px", self.draft.osd_horizontal_indent), StepId::OsdHIndent, self.editing_step.as_ref());
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Время показа (с)", "Display time (s)"), &format!("{}s", self.draft.osd_display_sec), StepId::OsdSec);
+                    let sec_fmt = if is_en_local { format!("{} s", self.draft.osd_display_sec) } else { format!("{} с", self.draft.osd_display_sec) };
+                    draw_stepper(&mut self.hits, y, tr("Время показа (с)", "Display time (s)"), &sec_fmt, StepId::OsdSec, self.editing_step.as_ref());
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Реагировать на все изменения громкости", "React to all volume changes"), self.draft.osd_react_all, ToggleId::OsdReactAll);
                     y += row_h + sc(10);
-                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                    if row_vis(y) {
                         let prc = Rect { left: lx, top: y + sc(2), right: lx + sc(210), bottom: y + row_h - sc(2) };
-                        let p_idx = self.hits.len();
-                        self.hits.push(Hit { rc: prc, action: HitAction::PreviewOsd });
-                        let p_hov = hover_idx == Some(p_idx);
-                        let p_prs = pressed_idx == Some(p_idx);
+                        let p_idx = push_clipped(&mut self.hits, prc, HitAction::PreviewOsd);
+                        let p_hov = p_idx.is_some() && hover_idx == p_idx;
+                        let p_prs = p_idx.is_some() && pressed_idx == p_idx;
                         if let Some(ref g) = gp {
                             let bg = if p_prs { pal.header_btn_pressed.argb(255) } else if p_hov { pal.card_selected_hover.argb(255) } else { pal.accent_soft.argb(255) };
                             g.fill_round_rect(prc.left as f32, prc.top as f32, (prc.right - prc.left) as f32, (prc.bottom - prc.top) as f32, sc(6) as f32, bg);
                             g.stroke_round_rect(prc.left as f32, prc.top as f32, (prc.right - prc.left) as f32, (prc.bottom - prc.top) as f32, sc(6) as f32, if p_hov || p_prs { 1.3 } else { 1.0 }, pal.accent.argb(255));
                         }
                         SelectObject(mem_dc, f_bold);
-                        Self::draw_text(mem_dc, tr("Показать пример OSD", "Preview OSD"), prc, pal.accent.colorref(), DT_CENTER);
+                        Self::draw_text(mem_dc, tr("Показать пример OSD", "Preview OSD"), prc, pal.accent_text.colorref(), DT_CENTER);
                         SelectObject(mem_dc, f_body);
                     }
                 }
                 SettingsTab::DevicesAndLimits => {
+                    let u_db = tr("дБ", "dB");
+                    let u_ms = tr("мс", "ms");
                     draw_toggle(&mut self.hits, y, tr("Ограничение максимальной громкости", "Enable volume limit"), self.draft.volume_limit_enabled, ToggleId::VolumeLimitOn);
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Порог лимита (%)", "Volume limit (%)"), &format!("{}%", self.draft.volume_limit), StepId::VolumeLimit);
+                    draw_stepper(&mut self.hits, y, tr("Порог лимита (%)", "Volume limit (%)"), &format!("{}%", self.draft.volume_limit), StepId::VolumeLimit, self.editing_step.as_ref());
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Синхронизировать громкость приложений", "Sync app volumes"), self.draft.sync_app_volume, ToggleId::SyncAppVolume);
                     y += row_h;
                     draw_toggle(&mut self.hits, y, tr("Сохранять баланс каналов", "Prevent resetting volume balance"), self.draft.prevent_balance_reset, ToggleId::PreventBalance);
                     y += row_h;
-                    draw_text_input(&mut self.hits, y, tr("Музыкальное приложение (exe)", "Music app name (exe)"), &self.draft.music_app_name, self.focused_text == Some(TextField::MusicAppName), TextField::MusicAppName);
+                    draw_text_input(&mut self.hits, y, tr("Музыкальное приложение (exe)", "Music app name (exe)"), &self.draft.music_app_name, self.focused_text == Some(TextField::MusicAppName), self.text_cursor, self.text_sel_all, TextField::MusicAppName);
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: цель (дБ)", "Auto-Leveler: target (dB)"), &format!("{} dB", self.draft.agc_target_db), StepId::AgcTargetDb);
+                    draw_stepper(&mut self.hits, y, tr("Выравнивание: цель (дБ)", "Leveler: target (dB)"), &format!("{} {u_db}", self.draft.agc_target_db), StepId::AgcTargetDb, self.editing_step.as_ref());
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: макс. усиление", "Auto-Leveler: max boost"), &format!("+{} dB", self.draft.agc_max_boost_db), StepId::AgcMaxBoostDb);
+                    draw_stepper(&mut self.hits, y, tr("Выравнивание: атака (мс)", "Leveler: attack (ms)"), &format!("{} {u_ms}", self.draft.agc_attack_ms), StepId::AgcAttackMs, self.editing_step.as_ref());
                     y += row_h;
-                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: макс. ослабление", "Auto-Leveler: max cut"), &format!("-{} dB", self.draft.agc_max_cut_db), StepId::AgcMaxCutDb);
+                    draw_stepper(&mut self.hits, y, tr("Выравнивание: релиз (мс)", "Leveler: release (ms)"), &format!("{} {u_ms}", self.draft.agc_release_ms), StepId::AgcReleaseMs, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Макс. усиление (дБ, 0 = лимитер)", "Max boost (dB, 0 = limiter)"), &format!("+{} {u_db}", self.draft.agc_max_boost_db), StepId::AgcMaxBoostDb, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Макс. ослабление (дБ, макс. 40)", "Max cut (dB, max 40)"), &format!("-{} {u_db}", self.draft.agc_max_cut_db), StepId::AgcMaxCutDb, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Порог тишины / Gate (дБ)", "Noise gate (dB)"), &format!("{} {u_db}", self.draft.agc_gate_db), StepId::AgcGateDb, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Удержание паузы (мс)", "Silence hold (ms)"), &format!("{} {u_ms}", self.draft.agc_hold_ms), StepId::AgcHoldMs, self.editing_step.as_ref());
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Плавный возврат (мс)", "Idle return (ms)"), &format!("{} {u_ms}", self.draft.agc_return_ms), StepId::AgcReturnMs, self.editing_step.as_ref());
                     y += row_h + sc(8);
-                    SelectObject(mem_dc, f_bold);
-                    Self::draw_text(mem_dc, tr("Устройства в цикле переключения:", "Devices in cycle list:"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
-                    SelectObject(mem_dc, f_body);
+                    if row_vis(y) {
+                        SelectObject(mem_dc, f_bold);
+                        Self::draw_text(mem_dc, tr("Устройства в цикле переключения:", "Devices in cycle list:"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
+                        SelectObject(mem_dc, f_body);
+                    }
                     y += row_h;
-                    // Render checked cycle devices first in exact cycle order with ^ / v reorder buttons.
+                    if self.devices.is_empty() && self.draft.cycle_devices.is_empty() {
+                        if row_vis(y) {
+                            Self::draw_text(mem_dc, tr("Нет активных устройств вывода", "No active playback devices"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
+                        }
+                        y += row_h;
+                    }
                     let cycle_len = self.draft.cycle_devices.len();
                     for cpos in 0..cycle_len {
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        if row_vis(y) {
                             let entry_id = self.draft.cycle_devices[cpos].id.clone();
-                            let entry_name = self.devices.iter().find(|d| d.id == entry_id).map(|d| d.name.clone()).unwrap_or_else(|| self.draft.cycle_devices[cpos].name.clone());
-                            let dev_idx_opt = self.devices.iter().position(|d| d.id == entry_id);
+                            let dev_idx_opt = self.devices.iter().position(|d| d.id.eq_ignore_ascii_case(&entry_id));
+                            let entry_name = dev_idx_opt
+                                .map(|i| self.devices[i].name.clone())
+                                .unwrap_or_else(|| format!("{} ({})", self.draft.cycle_devices[cpos].name, tr("отключено", "offline")));
                             let row_rc = Rect { left: lx, top: y, right: rx - sc(68), bottom: y + row_h };
-                            let r_idx = self.hits.len();
-                            if let Some(didx) = dev_idx_opt {
-                                self.hits.push(Hit { rc: row_rc, action: HitAction::ToggleCycleDevice(didx) });
-                            }
+                            let r_idx = if let Some(didx) = dev_idx_opt {
+                                push_clipped(&mut self.hits, row_rc, HitAction::ToggleCycleDevice(didx))
+                            } else {
+                                push_clipped(&mut self.hits, row_rc, HitAction::RemoveCycleDevice(cpos))
+                            };
                             let up_rc = Rect { left: rx - sc(60), top: y + sc(5), right: rx - sc(32), bottom: y + row_h - sc(5) };
                             let dn_rc = Rect { left: rx - sc(28), top: y + sc(5), right: rx, bottom: y + row_h - sc(5) };
-                            let up_idx = self.hits.len();
-                            if cpos > 0 {
-                                self.hits.push(Hit { rc: up_rc, action: HitAction::MoveCycleDevice(cpos, -1) });
-                            }
-                            let dn_idx = self.hits.len();
-                            if cpos + 1 < cycle_len {
-                                self.hits.push(Hit { rc: dn_rc, action: HitAction::MoveCycleDevice(cpos, 1) });
-                            }
-                            let r_hov = dev_idx_opt.is_some() && hover_idx == Some(r_idx);
-                            let r_prs = dev_idx_opt.is_some() && pressed_idx == Some(r_idx);
+                            let up_idx = if cpos > 0 {
+                                push_clipped(&mut self.hits, up_rc, HitAction::MoveCycleDevice(cpos, -1))
+                            } else {
+                                None
+                            };
+                            let dn_idx = if cpos + 1 < cycle_len {
+                                push_clipped(&mut self.hits, dn_rc, HitAction::MoveCycleDevice(cpos, 1))
+                            } else {
+                                None
+                            };
+                            let r_hov = r_idx.is_some() && hover_idx == r_idx;
+                            let r_prs = r_idx.is_some() && pressed_idx == r_idx;
                             if (r_hov || r_prs) && gp.is_some() {
                                 let g = gp.as_ref().unwrap();
                                 g.fill_round_rect((lx - sc(6)) as f32, (y + sc(2)) as f32, (rx - lx + sc(12)) as f32, (row_h - sc(4)) as f32, sc(6) as f32, if r_prs { pal.header_btn_pressed.argb(255) } else { pal.card_hover.argb(255) });
@@ -1264,31 +1909,40 @@ impl SettingsState {
                             }
                             let box_rc = Rect { left: lx, top: y + sc(7), right: lx + sc(18), bottom: y + sc(25) };
                             if let Some(ref g) = gp {
-                                g.fill_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, pal.accent.argb(255));
-                                let u_hov = cpos > 0 && hover_idx == Some(up_idx);
-                                let d_hov = cpos + 1 < cycle_len && hover_idx == Some(dn_idx);
+                                g.fill_round_rect(box_rc.left as f32, box_rc.top as f32, sc(18) as f32, sc(18) as f32, sc(4) as f32, if dev_idx_opt.is_some() { pal.accent.argb(255) } else { pal.danger_bg.argb(255) });
+                                let u_hov = up_idx.is_some() && hover_idx == up_idx;
+                                let d_hov = dn_idx.is_some() && hover_idx == dn_idx;
                                 g.fill_round_rect(up_rc.left as f32, up_rc.top as f32, sc(28) as f32, (up_rc.bottom - up_rc.top) as f32, sc(5) as f32, if u_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) });
                                 g.stroke_round_rect(up_rc.left as f32, up_rc.top as f32, sc(28) as f32, (up_rc.bottom - up_rc.top) as f32, sc(5) as f32, 1.0, if u_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                                 g.fill_round_rect(dn_rc.left as f32, dn_rc.top as f32, sc(28) as f32, (dn_rc.bottom - dn_rc.top) as f32, sc(5) as f32, if d_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) });
                                 g.stroke_round_rect(dn_rc.left as f32, dn_rc.top as f32, sc(28) as f32, (dn_rc.bottom - dn_rc.top) as f32, sc(5) as f32, 1.0, if d_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                             }
-                            Self::draw_text(mem_dc, "v", box_rc, pal.text_on_accent.colorref(), DT_CENTER);
-                            Self::draw_text(mem_dc, "^", up_rc, if cpos > 0 { pal.text.colorref() } else { pal.text_dim.colorref() }, DT_CENTER);
-                            Self::draw_text(mem_dc, "v", dn_rc, if cpos + 1 < cycle_len { pal.text.colorref() } else { pal.text_dim.colorref() }, DT_CENTER);
-                            Self::draw_text(mem_dc, &format!("{}. {}", cpos + 1, entry_name), Rect { left: lx + sc(28), top: y, right: rx - sc(68), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
+                            if dev_idx_opt.is_some() {
+                                Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE73E, box_rc, pal.text_on_accent.colorref());
+                            } else {
+                                Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE711, box_rc, pal.danger.colorref());
+                            }
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE70E, up_rc, if cpos > 0 { pal.text.colorref() } else { pal.text_dim.colorref() });
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE70D, dn_rc, if cpos + 1 < cycle_len { pal.text.colorref() } else { pal.text_dim.colorref() });
+                            Self::draw_text(
+                                mem_dc,
+                                &format!("{}. {}", cpos + 1, entry_name),
+                                Rect { left: lx + sc(28), top: y, right: rx - sc(68), bottom: y + row_h },
+                                if dev_idx_opt.is_some() { pal.text.colorref() } else { pal.danger.colorref() },
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
                         }
                         y += row_h;
                     }
                     for (idx, dev) in self.devices.iter().enumerate() {
-                        if self.draft.cycle_devices.iter().any(|e| e.id == dev.id) {
+                        if self.draft.cycle_devices.iter().any(|e| e.id.eq_ignore_ascii_case(&dev.id)) {
                             continue;
                         }
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        if row_vis(y) {
                             let row_rc = Rect { left: lx, top: y, right: rx, bottom: y + row_h };
-                            let r_idx = self.hits.len();
-                            self.hits.push(Hit { rc: row_rc, action: HitAction::ToggleCycleDevice(idx) });
-                            let r_hov = hover_idx == Some(r_idx);
-                            let r_prs = pressed_idx == Some(r_idx);
+                            let r_idx = push_clipped(&mut self.hits, row_rc, HitAction::ToggleCycleDevice(idx));
+                            let r_hov = r_idx.is_some() && hover_idx == r_idx;
+                            let r_prs = r_idx.is_some() && pressed_idx == r_idx;
                             if (r_hov || r_prs) && gp.is_some() {
                                 let g = gp.as_ref().unwrap();
                                 g.fill_round_rect((row_rc.left - sc(6)) as f32, (row_rc.top + sc(2)) as f32, (row_rc.right - row_rc.left + sc(12)) as f32, (row_h - sc(4)) as f32, sc(6) as f32, if r_prs { pal.header_btn_pressed.argb(255) } else { pal.card_hover.argb(255) });
@@ -1306,7 +1960,7 @@ impl SettingsState {
                     }
                     // Per-device custom icons (mixer & tray)
                     y += sc(8);
-                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                    if row_vis(y) {
                         SelectObject(mem_dc, f_bold);
                         Self::draw_text(
                             mem_dc,
@@ -1318,84 +1972,105 @@ impl SettingsState {
                         SelectObject(mem_dc, f_body);
                     }
                     y += row_h;
-                    let ico_sz = sc(18).max(16);
-                    for idx in 0..self.devices.len() {
-                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
-                            let (dev_id, dev_name, dev_ip, dev_ff) = {
-                                let d = &self.devices[idx];
-                                (d.id.clone(), d.name.clone(), d.icon_path.clone(), d.form_factor)
-                            };
-                            let spec = self.draft.get_device_icon_spec(&dev_id).to_string();
-                            let key = (idx, spec.clone(), ico_sz);
-                            let hicon = *self
-                                .dev_icon_previews
-                                .entry(key)
-                                .or_insert_with(|| icons::load_device_hicon(&spec, &dev_ip, dev_ff, ico_sz));
-                            if !hicon.is_null() {
-                                DrawIconEx(
+                    if self.devices.is_empty() {
+                        if row_vis(y) {
+                            Self::draw_text(mem_dc, tr("Нет активных устройств", "No active devices"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
+                        }
+                    } else {
+                        let ico_sz = sc(18).max(16);
+                        for idx in 0..self.devices.len() {
+                            if row_vis(y) {
+                                let (dev_id, dev_name, dev_ip, dev_ff) = {
+                                    let d = &self.devices[idx];
+                                    (d.id.clone(), d.name.clone(), d.icon_path.clone(), d.form_factor)
+                                };
+                                let spec = self.draft.get_device_icon_spec(&dev_id).to_string();
+                                let key = (idx, spec.clone(), ico_sz);
+                                let hicon = *self
+                                    .dev_icon_previews
+                                    .entry(key)
+                                    .or_insert_with(|| icons::load_device_hicon(&spec, &dev_ip, dev_ff, ico_sz));
+                                if !hicon.is_null() {
+                                    DrawIconEx(
+                                        mem_dc,
+                                        lx,
+                                        y + (row_h - ico_sz) / 2,
+                                        hicon,
+                                        ico_sz,
+                                        ico_sz,
+                                        0,
+                                        ptr::null_mut(),
+                                        DI_NORMAL,
+                                    );
+                                }
+                                Self::draw_text(
                                     mem_dc,
-                                    lx,
-                                    y + (row_h - ico_sz) / 2,
-                                    hicon,
-                                    ico_sz,
-                                    ico_sz,
-                                    0,
-                                    ptr::null_mut(),
-                                    DI_NORMAL,
+                                    &dev_name,
+                                    Rect { left: lx + sc(26), top: y, right: rx - sc(182), bottom: y + row_h },
+                                    pal.text.colorref(),
+                                    DT_LEFT | DT_END_ELLIPSIS,
+                                );
+                                let brc = Rect { left: rx - sc(174), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
+                                let b_idx = push_clipped(&mut self.hits, brc, HitAction::PickDeviceIcon(idx));
+                                let b_hov = b_idx.is_some() && hover_idx == b_idx;
+                                let b_prs = b_idx.is_some() && pressed_idx == b_idx;
+                                if let Some(ref g) = gp {
+                                    let bg = if b_prs {
+                                        pal.header_btn_pressed.argb(255)
+                                    } else if b_hov {
+                                        pal.header_btn_hover.argb(255)
+                                    } else {
+                                        pal.header_btn_bg.argb(255)
+                                    };
+                                    let bc = if b_prs {
+                                        pal.accent.argb(255)
+                                    } else if b_hov {
+                                        pal.border_hover.argb(255)
+                                    } else {
+                                        pal.border.argb(255)
+                                    };
+                                    g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                    g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if b_hov || b_prs { 1.2 } else { 1.0 }, bc);
+                                }
+                                let label = icons::icon_preset_label(&spec, is_en_local);
+                                Self::draw_text(
+                                    mem_dc,
+                                    &label,
+                                    Rect { left: brc.left + sc(6), top: brc.top, right: brc.right - sc(6), bottom: brc.bottom },
+                                    pal.text.colorref(),
+                                    DT_CENTER | DT_END_ELLIPSIS,
                                 );
                             }
-                            Self::draw_text(
-                                mem_dc,
-                                &dev_name,
-                                Rect { left: lx + sc(26), top: y, right: rx - sc(182), bottom: y + row_h },
-                                pal.text.colorref(),
-                                DT_LEFT | DT_END_ELLIPSIS,
-                            );
-                            let brc = Rect { left: rx - sc(174), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
-                            let b_idx = self.hits.len();
-                            self.hits.push(Hit { rc: brc, action: HitAction::PickDeviceIcon(idx) });
-                            let b_hov = hover_idx == Some(b_idx);
-                            let b_prs = pressed_idx == Some(b_idx);
-                            if let Some(ref g) = gp {
-                                let bg = if b_prs {
-                                    pal.header_btn_pressed.argb(255)
-                                } else if b_hov {
-                                    pal.header_btn_hover.argb(255)
-                                } else {
-                                    pal.header_btn_bg.argb(255)
-                                };
-                                let bc = if b_prs {
-                                    pal.accent.argb(255)
-                                } else if b_hov {
-                                    pal.border_hover.argb(255)
-                                } else {
-                                    pal.border.argb(255)
-                                };
-                                g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
-                                g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if b_hov || b_prs { 1.2 } else { 1.0 }, bc);
-                            }
-                            let label = icons::icon_preset_label(&spec, is_en_local);
-                            Self::draw_text(
-                                mem_dc,
-                                &label,
-                                Rect { left: brc.left + sc(6), top: brc.top, right: brc.right - sc(6), bottom: brc.bottom },
-                                pal.text.colorref(),
-                                DT_CENTER | DT_END_ELLIPSIS,
-                            );
+                            y += row_h;
                         }
-                        y += row_h;
                     }
                 }
             }
 
-            self.max_scroll = (y + row_h + self.scroll_y - (card_rc.bottom - sc(8))).max(0);
-            if self.scroll_y > self.max_scroll {
-                self.scroll_y = self.max_scroll;
+            RestoreDC(mem_dc, saved_clip);
+
+            // Interactive Fluent scrollbar
+            if self.max_scroll > 0 {
+                let track_top = card_rc.top + sc(6);
+                let track_h = (card_rc.bottom - card_rc.top - sc(12)).max(24);
+                let frac = (view_h as f32) / (content_h.max(1) as f32);
+                let thumb_h = ((track_h as f32) * frac).max(sc(28) as f32).round() as i32;
+                let thumb_y = track_top as f32 + ((self.scroll_y as f32) / (self.max_scroll as f32)) * ((track_h - thumb_h).max(0) as f32);
+                let sb_rc = Rect { left: card_rc.right - sc(12), top: track_top, right: card_rc.right - sc(2), bottom: track_top + track_h };
+                let sb_idx = self.hits.len();
+                self.hits.push(Hit { rc: sb_rc, action: HitAction::ScrollBar { track_top, track_h, thumb_h } });
+                let sb_hov = hover_idx == Some(sb_idx) || self.scroll_drag.is_some();
+                if let Some(ref g) = gp {
+                    let bar_w = if sb_hov { sc(7) } else { sc(5) };
+                    let bar_x = (card_rc.right - sc(4) - bar_w) as f32;
+                    g.fill_round_rect(bar_x, thumb_y, bar_w as f32, thumb_h as f32, (bar_w as f32) * 0.5, pal.scrollbar.argb(if sb_hov { 255 } else { 200 }));
+                }
             }
 
-            // Bottom Reset / Cancel / Save bar
+            // Bottom Reset (2-click confirm) / Cancel / Save bar
             SelectObject(mem_dc, f_bold);
-            let reset_rc = Rect { left: sc(20), top: h - sc(48), right: sc(130), bottom: h - sc(14) };
+            let reset_w = if self.reset_confirm { sc(150) } else { sc(110) };
+            let reset_rc = Rect { left: sc(20), top: h - sc(48), right: sc(20) + reset_w, bottom: h - sc(14) };
             let cancel_rc = Rect { left: w - sc(248), top: h - sc(48), right: w - sc(140), bottom: h - sc(14) };
             let save_rc = Rect { left: w - sc(130), top: h - sc(48), right: w - sc(20), bottom: h - sc(14) };
             let reset_idx = self.hits.len();
@@ -1407,10 +2082,10 @@ impl SettingsState {
             if let Some(ref g) = gp {
                 let r_hov = hover_idx == Some(reset_idx);
                 let r_prs = pressed_idx == Some(reset_idx);
-                let rbg = if r_prs { pal.danger_hover.argb(255) } else if r_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) };
-                g.fill_round_rect(reset_rc.left as f32, reset_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, rbg);
-                if r_hov || r_prs {
-                    g.stroke_round_rect(reset_rc.left as f32, reset_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, 1.2, pal.danger.argb(255));
+                let rbg = if self.reset_confirm || r_prs || r_hov { pal.danger_hover.argb(255) } else { pal.danger_bg.argb(255) };
+                g.fill_round_rect(reset_rc.left as f32, reset_rc.top as f32, reset_w as f32, sc(34) as f32, sc(6) as f32, rbg);
+                if self.reset_confirm || r_hov || r_prs {
+                    g.stroke_round_rect(reset_rc.left as f32, reset_rc.top as f32, reset_w as f32, sc(34) as f32, sc(6) as f32, 1.3, pal.danger.argb(255));
                 }
                 let c_hov = hover_idx == Some(cancel_idx);
                 let c_prs = pressed_idx == Some(cancel_idx);
@@ -1419,24 +2094,36 @@ impl SettingsState {
                 g.stroke_round_rect(cancel_rc.left as f32, cancel_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, if c_hov || c_prs { 1.2 } else { 1.0 }, if c_prs { pal.accent.argb(255) } else if c_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                 let s_hov = hover_idx == Some(save_idx);
                 let s_prs = pressed_idx == Some(save_idx);
-                let sbg = if s_prs { pal.border_selected.argb(220) } else if s_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) };
+                let sbg = if s_prs { pal.accent_pressed.argb(255) } else if s_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) };
                 g.fill_round_rect(save_rc.left as f32, save_rc.top as f32, sc(110) as f32, sc(34) as f32, sc(6) as f32, sbg);
             }
-            Self::draw_text(mem_dc, tr("Сбросить", "Reset"), reset_rc, pal.danger.colorref(), DT_CENTER);
+            Self::draw_text(
+                mem_dc,
+                if self.reset_confirm { tr("Точно сбросить?", "Confirm reset?") } else { tr("Сбросить", "Reset") },
+                reset_rc,
+                pal.danger.colorref(),
+                DT_CENTER,
+            );
             Self::draw_text(mem_dc, tr("Отмена", "Cancel"), cancel_rc, pal.text.colorref(), DT_CENTER);
             Self::draw_text(mem_dc, tr("Сохранить", "Save"), save_rc, pal.text_on_accent.colorref(), DT_CENTER);
 
             drop(gp);
             SelectObject(mem_dc, f_old);
-            DeleteObject(f_title);
-            DeleteObject(f_body);
-            DeleteObject(f_bold);
-
             BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bm);
-            DeleteObject(bm);
-            DeleteDC(mem_dc);
             EndPaint(self.hwnd, &ps);
+        }
+        if self.recalc_hover {
+            self.recalc_hover = false;
+            let mut pt = Point::default();
+            unsafe {
+                GetCursorPos(&mut pt);
+                ScreenToClient(self.hwnd, &mut pt);
+            }
+            let nh = self.hits.iter().position(|hit| in_rect(hit.rc, pt.x, pt.y));
+            if nh != self.hover_idx {
+                self.hover_idx = nh;
+                unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+            }
         }
     }
 }
@@ -1447,9 +2134,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         return 0;
     }
     if msg == WM_DESTROY {
+        KillTimer(hwnd, TIMER_APP_HINT);
         if !SETTINGS.is_null() {
             let mut owned = Box::from_raw(SETTINGS);
             SETTINGS = ptr::null_mut();
+            owned.gdi.destroy();
             owned.clear_dev_icon_previews();
             (owned.on_close)();
         }
@@ -1475,6 +2164,56 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         return DefWindowProcW(hwnd, msg, w, l);
     }
     match msg {
+        WM_SETTINGCHANGE => {
+            let tm = (*SETTINGS).draft.theme_mode;
+            apply_dwm_frame(hwnd, effective_is_dark(tm));
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_TIMER => {
+            if w == TIMER_APP_HINT {
+                KillTimer(hwnd, TIMER_APP_HINT);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (w & 0xFFFF) == 0 {
+                let st = &mut *SETTINGS;
+                st.recording = None;
+                st.focused_text = None;
+                st.text_sel_all = false;
+                st.reset_confirm = false;
+                if st.editing_step.is_some() {
+                    st.commit_active_step();
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let st = &mut *SETTINGS;
+            st.scroll_drag = None;
+            st.pressed_idx = None;
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            if l != 0 {
+                let mmi = &mut *(l as *mut MinMaxInfo);
+                let dpi = GetDpiForWindow(hwnd);
+                let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
+                mmi.pt_min_track_size = Point {
+                    x: (640.0 * s).round() as i32,
+                    y: (440.0 * s).round() as i32,
+                };
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let st = &mut *SETTINGS;
@@ -1489,7 +2228,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 ScreenToClient(hwnd, &mut pt);
                 let cid = if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
                     match hit.action {
-                        HitAction::FocusText(_) => IDC_IBEAM,
+                        HitAction::FocusText(_) | HitAction::EditStepper(_) => IDC_IBEAM,
                         _ => IDC_HAND,
                     }
                 } else {
@@ -1518,6 +2257,16 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             }
             let x = (l as u32 & 0xFFFF) as i16 as i32;
             let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some((track_top, track_h, thumb_h)) = st.scroll_drag {
+                let usable = (track_h - thumb_h).max(1) as f32;
+                let frac = (((y - track_top) as f32) - (thumb_h as f32) * 0.5).clamp(0.0, usable) / usable;
+                let ns = (frac * (st.max_scroll as f32)).round() as i32;
+                if ns != st.scroll_y {
+                    st.scroll_y = ns.clamp(0, st.max_scroll);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
             let nh = st.hits.iter().position(|hit| in_rect(hit.rc, x, y));
             if nh != st.hover_idx {
                 st.hover_idx = nh;
@@ -1536,8 +2285,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             0
         }
         WM_LBUTTONDOWN => {
-            // Drop &mut *SETTINGS before invoking on_save or posting WM_CLOSE (prevents UAF/reentrancy).
-            let post_act = {
+            let mut need_capture = false;
+            {
                 let st = &mut *SETTINGS;
                 let x = (l as u32 & 0xFFFF) as i16 as i32;
                 let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
@@ -1545,15 +2294,61 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 st.pressed_idx = hit_pos;
                 if let Some(pos) = hit_pos {
                     let act = st.hits[pos].action.clone();
+                    match act {
+                        HitAction::ScrollBar { track_top, track_h, thumb_h } => {
+                            st.scroll_drag = Some((track_top, track_h, thumb_h));
+                            let usable = (track_h - thumb_h).max(1) as f32;
+                            let frac = (((y - track_top) as f32) - (thumb_h as f32) * 0.5).clamp(0.0, usable) / usable;
+                            st.scroll_y = ((frac * (st.max_scroll as f32)).round() as i32).clamp(0, st.max_scroll);
+                            need_capture = true;
+                        }
+                        HitAction::EditStepper(_) | HitAction::FocusText(_) => {
+                            let _ = st.handle_action(act);
+                        }
+                        _ => {}
+                    }
                     InvalidateRect(hwnd, ptr::null(), 0);
-                    st.handle_action(act)
                 } else {
+                    if st.editing_step.is_some() {
+                        st.commit_active_step();
+                    }
                     st.recording = None;
                     st.focused_text = None;
+                    st.reset_confirm = false;
                     InvalidateRect(hwnd, ptr::null(), 0);
-                    None
                 }
+            }
+            if need_capture {
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let (need_release, post_act) = {
+                let st = &mut *SETTINGS;
+                let x = (l as u32 & 0xFFFF) as i16 as i32;
+                let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+                let was_scrolling = st.scroll_drag.take().is_some();
+                let pressed_pos = st.pressed_idx.take();
+                let mut pa = None;
+                if !was_scrolling {
+                    if let Some(pos) = pressed_pos {
+                        if let Some(hit) = st.hits.get(pos) {
+                            if in_rect(hit.rc, x, y) {
+                                let act = hit.action.clone();
+                                if !matches!(act, HitAction::ScrollBar { .. } | HitAction::EditStepper(_) | HitAction::FocusText(_)) {
+                                    pa = st.handle_action(act);
+                                }
+                            }
+                        }
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                (was_scrolling, pa)
             };
+            if need_release {
+                ReleaseCapture();
+            }
             if let Some(pa) = post_act {
                 match pa {
                     PostAction::CloseOnly => {
@@ -1562,6 +2357,22 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     PostAction::SaveAndClose(cb, cfg) => {
                         cb(cfg);
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    PostAction::SaveAndStay(cb, cfg) => {
+                        cb(cfg);
+                    }
+                    PostAction::ApplyThemeFrame(dark) => {
+                        apply_dwm_frame(hwnd, dark);
+                    }
+                    PostAction::SetTitle(title) => {
+                        SetWindowTextW(hwnd, wide(title).as_ptr());
+                    }
+                    PostAction::ApplyThemeAndTitle(dark, title) => {
+                        apply_dwm_frame(hwnd, dark);
+                        SetWindowTextW(hwnd, wide(title).as_ptr());
+                    }
+                    PostAction::PreviewOsd(cb, snap) => {
+                        cb(snap);
                     }
                     PostAction::PickAppToAdd => {
                         let candidates: Vec<(String, String)> = {
@@ -1573,7 +2384,14 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 .map(|s| (s.key, s.display_name))
                                 .collect()
                         };
-                        if !candidates.is_empty() {
+                        if candidates.is_empty() {
+                            if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                let st = &mut *SETTINGS;
+                                st.app_pick_hint_until = GetTickCount64().saturating_add(4000);
+                                SetTimer(hwnd, TIMER_APP_HINT, 4050, ptr::null_mut());
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        } else {
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
                                 for (i, (_, label)) in candidates.iter().enumerate() {
@@ -1585,22 +2403,25 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if cmd >= 100 && !SETTINGS.is_null() {
-                                    if let Some((key, label)) = candidates.get(cmd - 100) {
-                                        let st = &mut *SETTINGS;
-                                        if !st.draft.app_hotkeys.iter().any(|h| h.target_key == *key) {
-                                            st.draft.app_hotkeys.push(EntityHotkey {
-                                                target_key: key.clone(),
-                                                label: label.clone(),
-                                                primary_hotkey: String::new(),
-                                                secondary_hotkey: String::new(),
-                                                mute_hotkey: String::new(),
-                                                vol_up_hotkey: String::new(),
-                                                vol_down_hotkey: String::new(),
-                                            });
-                                            InvalidateRect(hwnd, ptr::null(), 0);
+                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                    let st = &mut *SETTINGS;
+                                    st.pressed_idx = None;
+                                    if cmd >= 100 {
+                                        if let Some((key, label)) = candidates.get(cmd - 100) {
+                                            if !st.draft.app_hotkeys.iter().any(|h| h.target_key == *key) {
+                                                st.draft.app_hotkeys.push(EntityHotkey {
+                                                    target_key: key.clone(),
+                                                    label: label.clone(),
+                                                    primary_hotkey: String::new(),
+                                                    secondary_hotkey: String::new(),
+                                                    mute_hotkey: String::new(),
+                                                    vol_up_hotkey: String::new(),
+                                                    vol_down_hotkey: String::new(),
+                                                });
+                                            }
                                         }
                                     }
+                                    InvalidateRect(hwnd, ptr::null(), 0);
                                 }
                             }
                         }
@@ -1610,7 +2431,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                             let st = &*SETTINGS;
                             st.devices
                                 .iter()
-                                .filter(|d| !st.draft.device_hotkeys.iter().any(|h| h.target_key == d.id))
+                                .filter(|d| !st.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(&d.id)))
                                 .map(|d| (d.id.clone(), d.name.clone()))
                                 .collect()
                         };
@@ -1626,22 +2447,25 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if cmd >= 200 && !SETTINGS.is_null() {
-                                    if let Some((id, label)) = candidates.get(cmd - 200) {
-                                        let st = &mut *SETTINGS;
-                                        if !st.draft.device_hotkeys.iter().any(|h| h.target_key == *id) {
-                                            st.draft.device_hotkeys.push(EntityHotkey {
-                                                target_key: id.clone(),
-                                                label: label.clone(),
-                                                primary_hotkey: String::new(),
-                                                secondary_hotkey: String::new(),
-                                                mute_hotkey: String::new(),
-                                                vol_up_hotkey: String::new(),
-                                                vol_down_hotkey: String::new(),
-                                            });
-                                            InvalidateRect(hwnd, ptr::null(), 0);
+                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                    let st = &mut *SETTINGS;
+                                    st.pressed_idx = None;
+                                    if cmd >= 200 {
+                                        if let Some((id, label)) = candidates.get(cmd - 200) {
+                                            if !st.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(id)) {
+                                                st.draft.device_hotkeys.push(EntityHotkey {
+                                                    target_key: id.clone(),
+                                                    label: label.clone(),
+                                                    primary_hotkey: String::new(),
+                                                    secondary_hotkey: String::new(),
+                                                    mute_hotkey: String::new(),
+                                                    vol_up_hotkey: String::new(),
+                                                    vol_down_hotkey: String::new(),
+                                                });
+                                            }
                                         }
                                     }
+                                    InvalidateRect(hwnd, ptr::null(), 0);
                                 }
                             }
                         }
@@ -1679,20 +2503,27 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if !SETTINGS.is_null() {
+                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                    (*SETTINGS).pressed_idx = None;
                                     if cmd >= 300 && cmd < 300 + icons::ICON_PRESETS.len() {
-                                        let preset_id = icons::ICON_PRESETS[cmd - 300].0;
                                         let st = &mut *SETTINGS;
+                                        let preset_id = icons::ICON_PRESETS[cmd - 300].0;
                                         st.draft.set_device_icon_spec(&dev_id, preset_id.to_string());
                                         st.clear_dev_icon_previews();
                                         InvalidateRect(hwnd, ptr::null(), 0);
                                     } else if cmd == 350 {
-                                        if let Some(chosen) = icons::pick_ico_file_dialog(hwnd, is_en) {
-                                            let st = &mut *SETTINGS;
-                                            st.draft.set_device_icon_spec(&dev_id, format!("file:{chosen}"));
-                                            st.clear_dev_icon_previews();
+                                        // Call modal file dialog with NO active &mut *SETTINGS borrow to avoid reentrant UB/UAF.
+                                        let chosen_opt = icons::pick_ico_file_dialog(hwnd, is_en);
+                                        if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                            if let Some(chosen) = chosen_opt {
+                                                let st = &mut *SETTINGS;
+                                                st.draft.set_device_icon_spec(&dev_id, format!("file:{chosen}"));
+                                                st.clear_dev_icon_previews();
+                                            }
                                             InvalidateRect(hwnd, ptr::null(), 0);
                                         }
+                                    } else {
+                                        InvalidateRect(hwnd, ptr::null(), 0);
                                     }
                                 }
                             }
@@ -1702,42 +2533,205 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             }
             0
         }
-        WM_LBUTTONUP => {
-            let st = &mut *SETTINGS;
-            if st.pressed_idx.is_some() {
-                st.pressed_idx = None;
-                InvalidateRect(hwnd, ptr::null(), 0);
+        WM_MOUSEWHEEL => {
+            let scrolled = {
+                let st = &mut *SETTINGS;
+                if st.editing_step.is_some() {
+                    st.commit_active_step();
+                }
+                let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+                let s = st.scale();
+                let notches = (delta.abs() / 120).max(1);
+                let step = ((44.0 * s).round() as i32) * notches;
+                let dir = if delta > 0 { -step } else { step };
+                let prev = st.scroll_y;
+                st.scroll_y = (st.scroll_y + dir).clamp(0, st.max_scroll);
+                let changed = st.scroll_y != prev;
+                if changed {
+                    st.recalc_hover = true;
+                }
+                changed
+            };
+            InvalidateRect(hwnd, ptr::null(), 0);
+            if scrolled {
+                UpdateWindow(hwnd);
             }
             0
         }
-        WM_MOUSEWHEEL => {
-            let st = &mut *SETTINGS;
-            let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
-            st.scroll_y = (st.scroll_y - delta / 3).clamp(0, st.max_scroll);
-            InvalidateRect(hwnd, ptr::null(), 0);
-            0
-        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if msg == WM_SYSKEYDOWN && w == 0x73 && GetKeyState(VK_MENU) < 0 && (*SETTINGS).recording.is_none() {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             let should_close = {
                 let st = &mut *SETTINGS;
+                let ctrl = GetKeyState(VK_CONTROL) < 0;
                 if let Some(slot) = st.recording.clone() {
+                    let mut mods = 0u32;
+                    if ctrl { mods |= MOD_CONTROL; }
+                    if GetKeyState(VK_MENU) < 0 { mods |= MOD_ALT; }
+                    if GetKeyState(VK_SHIFT) < 0 { mods |= MOD_SHIFT; }
+                    if GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 { mods |= MOD_WIN; }
                     if w == VK_ESCAPE {
                         st.recording = None;
-                    } else {
-                        let mut mods = 0u32;
-                        if GetKeyState(VK_CONTROL) < 0 { mods |= MOD_CONTROL; }
-                        if GetKeyState(VK_MENU) < 0 { mods |= MOD_ALT; }
-                        if GetKeyState(VK_SHIFT) < 0 { mods |= MOD_SHIFT; }
-                        if GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 { mods |= MOD_WIN; }
-                        if let Some(hk) = format_hotkey_from_vk(mods, w as u32) {
-                            st.set_slot_str(slot, hk);
-                            st.recording = None;
-                        }
+                    } else if (w == VK_DELETE || w == VK_BACK) && mods == 0 {
+                        st.set_slot_str(slot, String::new());
+                        st.recording = None;
+                    } else if let Some(hk) = format_hotkey_from_vk(mods, w as u32) {
+                        st.set_slot_str(slot, hk);
+                        st.recording = None;
                     }
                     InvalidateRect(hwnd, ptr::null(), 0);
                     false
-                } else if st.focused_text.is_some() && (w == VK_ESCAPE || w == VK_RETURN) {
-                    st.focused_text = None;
+                } else if let Some((sid, ref mut txt, ref mut cur, ref mut sel_all)) = st.editing_step {
+                    let allow_minus = stepper_allows_minus(sid);
+                    if w == VK_ESCAPE {
+                        st.editing_step = None;
+                    } else if w == VK_RETURN {
+                        st.commit_active_step();
+                    } else if w == VK_A && ctrl {
+                        *sel_all = true;
+                    } else if w == VK_X && ctrl {
+                        if *sel_all {
+                            let snap = txt.clone();
+                            clipboard_write_text(hwnd, &snap);
+                            txt.clear();
+                            *cur = 0;
+                            *sel_all = false;
+                        }
+                    } else if w == VK_C && ctrl {
+                        let snap = txt.clone();
+                        clipboard_write_text(hwnd, &snap);
+                    } else if w == VK_V && ctrl {
+                        if let Some(clip) = clipboard_read_text(hwnd) {
+                            let has_valid = clip.chars().any(|ch| ch.is_ascii_digit() || (allow_minus && ch == '-'));
+                            if *sel_all && has_valid {
+                                txt.clear();
+                                *cur = 0;
+                                *sel_all = false;
+                            }
+                            for ch in clip.chars() {
+                                if ch.is_ascii_digit() || (allow_minus && ch == '-') {
+                                    if ch == '-' {
+                                        if !txt.starts_with('-') && *cur == 0 {
+                                            txt.insert(0, '-');
+                                            *cur = 1;
+                                        }
+                                    } else if txt.chars().count() < 8 {
+                                        let b = byte_idx_at(txt, *cur);
+                                        txt.insert(b, ch);
+                                        *cur += 1;
+                                    }
+                                }
+                            }
+                        }
+                    } else if w == VK_BACK {
+                        if *sel_all {
+                            txt.clear();
+                            *cur = 0;
+                            *sel_all = false;
+                        } else if *cur > 0 {
+                            let b0 = byte_idx_at(txt, *cur - 1);
+                            let b1 = byte_idx_at(txt, *cur);
+                            txt.replace_range(b0..b1, "");
+                            *cur -= 1;
+                        }
+                    } else if w == VK_DELETE {
+                        if *sel_all {
+                            txt.clear();
+                            *cur = 0;
+                            *sel_all = false;
+                        } else if *cur < txt.chars().count() {
+                            let b0 = byte_idx_at(txt, *cur);
+                            let b1 = byte_idx_at(txt, *cur + 1);
+                            txt.replace_range(b0..b1, "");
+                        }
+                    } else if w == VK_LEFT {
+                        if *sel_all { *cur = 0; *sel_all = false; } else { *cur = cur.saturating_sub(1); }
+                    } else if w == VK_RIGHT {
+                        if *sel_all { *cur = txt.chars().count(); *sel_all = false; } else { *cur = (*cur + 1).min(txt.chars().count()); }
+                    } else if w == VK_HOME {
+                        *cur = 0;
+                        *sel_all = false;
+                    } else if w == VK_END {
+                        *cur = txt.chars().count();
+                        *sel_all = false;
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    false
+                } else if let Some(tf) = st.focused_text.clone() {
+                    if w == VK_ESCAPE || w == VK_RETURN {
+                        st.focused_text = None;
+                    } else {
+                        let sel_all = st.text_sel_all;
+                        let target = match tf {
+                            TextField::SystemSoundsName => &mut st.draft.system_sounds_name,
+                            TextField::MusicAppName => &mut st.draft.music_app_name,
+                        };
+                        let len = target.chars().count();
+                        let cur = st.text_cursor.min(len);
+                        if w == VK_A && ctrl {
+                            st.text_sel_all = true;
+                        } else if w == VK_LEFT {
+                            if sel_all {
+                                st.text_cursor = 0;
+                                st.text_sel_all = false;
+                            } else {
+                                st.text_cursor = cur.saturating_sub(1);
+                            }
+                        } else if w == VK_RIGHT {
+                            if sel_all {
+                                st.text_cursor = len;
+                                st.text_sel_all = false;
+                            } else {
+                                st.text_cursor = (cur + 1).min(len);
+                            }
+                        } else if w == VK_HOME {
+                            st.text_cursor = 0;
+                            st.text_sel_all = false;
+                        } else if w == VK_END {
+                            st.text_cursor = len;
+                            st.text_sel_all = false;
+                        } else if w == VK_DELETE {
+                            if sel_all {
+                                target.clear();
+                                st.text_cursor = 0;
+                                st.text_sel_all = false;
+                            } else if cur < len {
+                                let b0 = byte_idx_at(target, cur);
+                                let b1 = byte_idx_at(target, cur + 1);
+                                target.replace_range(b0..b1, "");
+                            }
+                        } else if w == VK_X && ctrl {
+                            if sel_all {
+                                let snap = target.clone();
+                                clipboard_write_text(hwnd, &snap);
+                                target.clear();
+                                st.text_cursor = 0;
+                                st.text_sel_all = false;
+                            }
+                        } else if w == VK_C && ctrl {
+                            let snap = target.clone();
+                            clipboard_write_text(hwnd, &snap);
+                        } else if w == VK_V && ctrl {
+                            if let Some(clip) = clipboard_read_text(hwnd) {
+                                let has_valid = clip.chars().any(|ch| ch >= ' ' && ch != '\x7F');
+                                let mut c = cur;
+                                if sel_all && has_valid {
+                                    target.clear();
+                                    c = 0;
+                                    st.text_sel_all = false;
+                                }
+                                for ch in clip.chars() {
+                                    if ch >= ' ' && ch != '\x7F' && target.chars().count() < 260 {
+                                        let b = byte_idx_at(target, c);
+                                        target.insert(b, ch);
+                                        c += 1;
+                                    }
+                                }
+                                st.text_cursor = c;
+                            }
+                        }
+                    }
                     InvalidateRect(hwnd, ptr::null(), 0);
                     false
                 } else {
@@ -1751,17 +2745,59 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         }
         WM_CHAR => {
             let st = &mut *SETTINGS;
+            if let Some((sid, ref mut txt, ref mut cur, ref mut sel_all)) = st.editing_step {
+                let allow_minus = stepper_allows_minus(sid);
+                if let Some(ch) = char::from_u32(w as u32) {
+                    if ch.is_ascii_digit() || (allow_minus && ch == '-') {
+                        if *sel_all {
+                            txt.clear();
+                            *cur = 0;
+                            *sel_all = false;
+                        }
+                        if ch == '-' {
+                            if !txt.starts_with('-') && *cur == 0 {
+                                txt.insert(0, '-');
+                                *cur = 1;
+                            }
+                        } else if txt.chars().count() < 8 {
+                            let b = byte_idx_at(txt, *cur);
+                            txt.insert(b, ch);
+                            *cur += 1;
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
             if let Some(tf) = st.focused_text.clone() {
+                let sel_all = st.text_sel_all;
                 let target = match tf {
                     TextField::SystemSoundsName => &mut st.draft.system_sounds_name,
                     TextField::MusicAppName => &mut st.draft.music_app_name,
                 };
+                let mut cur = st.text_cursor.min(target.chars().count());
                 if w == VK_BACK {
-                    target.pop();
+                    if sel_all {
+                        target.clear();
+                        st.text_cursor = 0;
+                        st.text_sel_all = false;
+                    } else if cur > 0 {
+                        let b0 = byte_idx_at(target, cur - 1);
+                        let b1 = byte_idx_at(target, cur);
+                        target.replace_range(b0..b1, "");
+                        st.text_cursor = cur - 1;
+                    }
                 } else if w >= 0x20 && w != 0x7F {
                     if let Some(ch) = char::from_u32(w as u32) {
-                        if target.chars().count() < 48 {
-                            target.push(ch);
+                        if sel_all {
+                            target.clear();
+                            cur = 0;
+                            st.text_sel_all = false;
+                        }
+                        if target.chars().count() < 260 {
+                            let b = byte_idx_at(target, cur);
+                            target.insert(b, ch);
+                            st.text_cursor = cur + 1;
                         }
                     }
                 }
@@ -1785,5 +2821,40 @@ mod tests {
         assert_eq!(scaled_settings_client_size(120), (800, 700));
         assert_eq!(scaled_settings_client_size(144), (960, 840));
         assert_eq!(scaled_settings_client_size(192), (1280, 1120));
+    }
+
+    #[test]
+    fn commit_stepper_text_allows_custom_ranges_and_rejects_garbage() {
+        let mut cfg = AppConfig::default();
+        assert!(commit_stepper_text(&mut cfg, StepId::VolumeStep, "45"));
+        assert_eq!(cfg.volume_step, 45);
+        assert!(commit_stepper_text(&mut cfg, StepId::WindowWidth, "1600"));
+        assert_eq!(cfg.window_width, 1600);
+        assert!(commit_stepper_text(&mut cfg, StepId::OsdSec, "300"));
+        assert_eq!(cfg.osd_display_sec, 300);
+        assert!(commit_stepper_text(&mut cfg, StepId::VolumeLimit, "5"));
+        assert_eq!(cfg.volume_limit, 5);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcTargetDb, "32"));
+        assert_eq!(cfg.agc_target_db, -32);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcTargetDb, "-72"));
+        assert_eq!(cfg.agc_target_db, -72);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcAttackMs, "1200"));
+        assert_eq!(cfg.agc_attack_ms, 1200);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcReleaseMs, "5500"));
+        assert_eq!(cfg.agc_release_ms, 5500);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcMaxBoostDb, "48"));
+        assert_eq!(cfg.agc_max_boost_db, 48);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcMaxCutDb, "48"));
+        assert_eq!(cfg.agc_max_cut_db, MAX_AGC_CUT_DB);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcGateDb, "64"));
+        assert_eq!(cfg.agc_gate_db, -64);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcHoldMs, "900"));
+        assert_eq!(cfg.agc_hold_ms, 900);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcReturnMs, "3000"));
+        assert_eq!(cfg.agc_return_ms, 3000);
+        assert!(!commit_stepper_text(&mut cfg, StepId::AgcTargetDb, ""));
+        assert!(!commit_stepper_text(&mut cfg, StepId::AgcTargetDb, "-"));
+        assert!(!commit_stepper_text(&mut cfg, StepId::VolumeStep, "abc"));
+        assert_eq!(cfg.volume_step, 45);
     }
 }
