@@ -95,6 +95,7 @@ const SHGFI_SMALLICON: u32 = 0x0000_0001;
 const DI_NORMAL: u32 = 0x0003;
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
+const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_ESCAPE: usize = 0x1B;
 const VK_END: usize = 0x23;
@@ -921,6 +922,13 @@ enum DragTarget {
     Master,
     Session(String),
     AgcTarget,
+    Scrub {
+        target: EditTarget,
+        start_x: i32,
+        last_x: i32,
+        accum: f32,
+        moved: bool,
+    },
     SessionScroll {
         track_top: i32,
         track_h: i32,
@@ -1410,6 +1418,44 @@ pub fn format_tray_tooltip(dev_name: &str, vol: u32, muted: bool, lang: AppLang)
     }
 }
 
+pub(crate) fn adaptive_ms_scrub_rate(cur_ms: u32) -> f32 {
+    if cur_ms < 100 {
+        0.5
+    } else if cur_ms < 500 {
+        2.0
+    } else if cur_ms < 2000 {
+        5.0
+    } else {
+        20.0
+    }
+}
+
+pub(crate) fn advance_scrub_accum(
+    accum: &mut f32,
+    dx_px: i32,
+    dpi_scale: f32,
+    base_rate_per_px: f32,
+    fine: bool,
+    fast: bool,
+) -> i64 {
+    let s = dpi_scale.max(0.5);
+    let mult = if fine {
+        0.25
+    } else if fast {
+        4.0
+    } else {
+        1.0
+    };
+    *accum += (dx_px as f32 / s) * base_rate_per_px * mult;
+    let step = accum.trunc() as i64;
+    *accum -= step as f32;
+    step
+}
+
+pub(crate) fn scrub_threshold_px(dpi_scale: f32) -> i32 {
+    ((4.0 * dpi_scale.max(0.5)).round() as i32).max(4)
+}
+
 fn eq_dev_id(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -1539,6 +1585,7 @@ fn draw_inline_value_chip(
     rc: Rect,
     text: &str,
     focused: bool,
+    scrubbing: bool,
     select_all: bool,
     cursor: usize,
     hovered: bool,
@@ -1554,6 +1601,9 @@ fn draw_inline_value_chip(
                 g.fill_round_rect(rc.left as f32 + 2.0, rc.top as f32 + 2.0, ((rc.right - rc.left) - 4).max(2) as f32, ((rc.bottom - rc.top) - 4).max(2) as f32, sc(3), pal.accent_soft.argb(255));
             }
             g.stroke_round_rect(rc.left as f32 + 0.5, rc.top as f32 + 0.5, (rc.right - rc.left - 1) as f32, (rc.bottom - rc.top - 1) as f32, sc(4), 1.3, pal.accent.argb(255));
+        } else if scrubbing {
+            g.fill_round_rect(rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, sc(4), pal.accent_soft.argb(255));
+            g.stroke_round_rect(rc.left as f32 + 0.5, rc.top as f32 + 0.5, (rc.right - rc.left - 1) as f32, (rc.bottom - rc.top - 1) as f32, sc(4), 1.3, pal.accent.argb(255));
         } else if hovered {
             g.fill_round_rect(rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, sc(4), pal.header_btn_hover.argb(220));
             g.stroke_round_rect(rc.left as f32 + 0.5, rc.top as f32 + 0.5, (rc.right - rc.left - 1) as f32, (rc.bottom - rc.top - 1) as f32, sc(4), 1.0, pal.border_hover.argb(255));
@@ -1562,7 +1612,7 @@ fn draw_inline_value_chip(
             g.stroke_round_rect(rc.left as f32 + 0.5, rc.top as f32 + 0.5, (rc.right - rc.left - 1) as f32, (rc.bottom - rc.top - 1) as f32, sc(4), 0.9, pal.border.argb(165));
         }
     }
-    let text_col = if focused || hovered {
+    let text_col = if focused || scrubbing || hovered {
         pal.text.colorref()
     } else {
         pal.text_dim.colorref()
@@ -1659,6 +1709,7 @@ fn render_popup_surface(
     hotkey_failures: &[String],
     agc: &AgcDisplay,
     active_edit: Option<&PopupEdit>,
+    active_scrub: Option<&EditTarget>,
     fonts: &FontCache,
     icon_lookup: &mut dyn FnMut(&str) -> *mut c_void,
     dev_icon_lookup: &mut dyn FnMut(&AudioDevice) -> *mut c_void,
@@ -1930,6 +1981,7 @@ fn render_popup_surface(
                 DT_LEFT | DT_END_ELLIPSIS,
             );
             let m_edit = active_edit.filter(|e| e.target == EditTarget::MasterVol);
+            let m_scrub = active_scrub == Some(&EditTarget::MasterVol);
             let pct_rc = Rect { left: mrc.right - sc(60), top: mrc.top + sc(6), right: mrc.right - sc(10), bottom: mrc.top + sc(27) };
             let mv_idx = hits.len();
             hits.push(HitRect { rc: pct_rc, kind: HitKind::MasterVolInput });
@@ -1942,13 +1994,14 @@ fn render_popup_surface(
                 format!("{master_vol}%")
             };
             SelectObject(hdc, f_small);
-            if m_edit.is_some() || mv_hov {
+            if m_edit.is_some() || m_scrub || mv_hov {
                 draw_inline_value_chip(
                     hdc,
                     gp.as_ref(),
                     pct_rc,
                     &pct_txt,
                     m_edit.is_some(),
+                    m_scrub,
                     m_edit.map(|e| e.select_all).unwrap_or(false),
                     m_edit.map(|e| e.cursor).unwrap_or(0),
                     mv_hov,
@@ -2064,12 +2117,14 @@ fn render_popup_surface(
             } else {
                 format!("Цель: {} дБ", agc.target_db.round() as i32)
             };
+            let t_scrub = active_scrub == Some(&EditTarget::AgcTargetDb);
             draw_inline_value_chip(
                 hdc,
                 gp.as_ref(),
                 target_rc,
                 &target_txt,
                 t_edit.is_some(),
+                t_scrub,
                 t_edit.map(|e| e.select_all).unwrap_or(false),
                 t_edit.map(|e| e.cursor).unwrap_or(0),
                 t_hov,
@@ -2257,13 +2312,21 @@ fn render_popup_surface(
                 let c_idx = hits.len();
                 hits.push(HitRect { rc: crc, kind });
                 let ed = active_edit.filter(|e| e.target == et);
+                let c_scrub = active_scrub == Some(&et);
                 let c_hov = hover_idx == Some(c_idx);
                 let txt = ed.map(|e| e.text.clone()).unwrap_or(default_txt);
                 if warn_boost && ed.is_none() {
                     if let Some(ref g) = gp {
-                        let bg = if c_hov { pal.header_btn_hover.argb(235) } else { pal.header_btn_bg.argb(190) };
+                        let bg = if c_scrub {
+                            pal.accent_soft.argb(255)
+                        } else if c_hov {
+                            pal.header_btn_hover.argb(235)
+                        } else {
+                            pal.header_btn_bg.argb(190)
+                        };
+                        let bc = if c_scrub { pal.accent.argb(255) } else { pal.warning_bar.argb(210) };
                         g.fill_round_rect(crc.left as f32, crc.top as f32, cw_use as f32, c_h as f32, (4.0 * s).round(), bg);
-                        g.stroke_round_rect(crc.left as f32 + 0.5, crc.top as f32 + 0.5, (cw_use - 1) as f32, (c_h - 1) as f32, (4.0 * s).round(), 1.1, pal.warning_text.argb(210));
+                        g.stroke_round_rect(crc.left as f32 + 0.5, crc.top as f32 + 0.5, (cw_use - 1) as f32, (c_h - 1) as f32, (4.0 * s).round(), if c_scrub { 1.3 } else { 1.1 }, bc);
                     }
                     let pad_x = (3.0 * s).round() as i32;
                     draw_text_line(
@@ -2280,6 +2343,7 @@ fn render_popup_surface(
                         crc,
                         &txt,
                         ed.is_some(),
+                        c_scrub,
                         ed.map(|e| e.select_all).unwrap_or(false),
                         ed.map(|e| e.cursor).unwrap_or(0),
                         c_hov,
@@ -2421,6 +2485,7 @@ fn render_popup_surface(
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
                 let s_edit = active_edit.filter(|e| matches!(&e.target, EditTarget::SessionVol(k) if k == &sess.key));
+                let s_scrub = matches!(active_scrub, Some(EditTarget::SessionVol(k)) if k == &sess.key);
                 let spct_rc = Rect { left: src.right - sc(58), top: src.top + sc(3), right: src.right - sc(10), bottom: src.top + sc(22) };
                 let sv_idx = intersect_rect(spct_rc, clip_rc).map(|clipped| {
                     let idx = hits.len();
@@ -2436,13 +2501,14 @@ fn render_popup_surface(
                     format!("{}%", sess.volume)
                 };
                 SelectObject(hdc, f_small);
-                if s_edit.is_some() || sv_hov {
+                if s_edit.is_some() || s_scrub || sv_hov {
                     draw_inline_value_chip(
                         hdc,
                         gp.as_ref(),
                         spct_rc,
                         &pct,
                         s_edit.is_some(),
+                        s_scrub,
                         s_edit.map(|e| e.select_all).unwrap_or(false),
                         s_edit.map(|e| e.cursor).unwrap_or(0),
                         sv_hov,
@@ -2638,13 +2704,13 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
         };
         // Resolve the exact hit index for "Системные звуки" row instead of hardcoding a stale index.
         let (probe_hits, _, _) = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, None, None, &[], &agc_disp, None, &fc, &mut null_icon, &mut dev_icon,
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, None, None, &[], &agc_disp, None, None, &fc, &mut null_icon, &mut dev_icon,
         );
         let sys_hover = probe_hits
             .iter()
             .position(|hr| matches!(&hr.kind, HitKind::SessionMute(k) if k == "sys"));
         let _ = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, sys_hover, None, &[], &agc_disp, None, &fc, &mut null_icon, &mut dev_icon,
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, sys_hover, None, &[], &agc_disp, None, None, &fc, &mut null_icon, &mut dev_icon,
         );
         fc.destroy();
         if !ico_spk.is_null() { DestroyIcon(ico_spk); }
@@ -4339,6 +4405,10 @@ impl AppState {
             let key = (d.id.clone(), spec.to_string(), d.icon_path.clone(), dev_ico_sz);
             dev_icons_ref.get(&key).copied().unwrap_or(ptr::null_mut())
         };
+        let active_scrub_target = match &self.drag {
+            Some((DragTarget::Scrub { target, moved: true, .. }, _)) => Some(target),
+            _ => None,
+        };
         let (hits, max_scroll, clip_rc) = render_popup_surface(
             mem_dc,
             w,
@@ -4357,6 +4427,7 @@ impl AppState {
             &self.hotkey_failures,
             &agc_disp,
             self.active_edit.as_ref(),
+            active_scrub_target,
             &self.fonts,
             &mut icon_fn,
             &mut dev_icon_fn,
@@ -4428,6 +4499,135 @@ impl AppState {
         let Some((target, trc)) = self.drag.clone() else {
             return;
         };
+        if let DragTarget::Scrub {
+            target: scrub_target,
+            start_x,
+            last_x,
+            mut accum,
+            moved,
+        } = target
+        {
+            let mut pt = Point::default();
+            unsafe { GetCursorPos(&mut pt) };
+            let s = self.dpi_scale(self.popup_hwnd).max(0.5);
+            if !moved {
+                if (pt.x - start_x).abs() < scrub_threshold_px(s) {
+                    return;
+                }
+                self.drag = Some((
+                    DragTarget::Scrub {
+                        target: scrub_target,
+                        start_x,
+                        last_x: pt.x,
+                        accum: 0.0,
+                        moved: true,
+                    },
+                    trc,
+                ));
+                unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
+                return;
+            }
+            let dx = pt.x - last_x;
+            let fine = unsafe { GetKeyState(VK_SHIFT) < 0 };
+            let fast = unsafe { GetKeyState(VK_CONTROL) < 0 };
+            let rate = match scrub_target {
+                EditTarget::AgcTargetDb => 0.25,
+                EditTarget::AgcAttackMs => adaptive_ms_scrub_rate(self.cfg.agc_attack_ms),
+                EditTarget::AgcReleaseMs => adaptive_ms_scrub_rate(self.cfg.agc_release_ms),
+                EditTarget::AgcMaxBoostDb => 0.20,
+                EditTarget::MasterVol | EditTarget::SessionVol(_) => 0.50,
+            };
+            let step = advance_scrub_accum(&mut accum, dx, s, rate, fine, fast);
+            let mut changed = false;
+            let mut hit_bound = false;
+            if step != 0 {
+                match &scrub_target {
+                    EditTarget::AgcTargetDb => {
+                        let cur = self.cfg.agc_target_db as i64;
+                        let next = (cur + step).clamp(MIN_AGC_DB as i64, MAX_AGC_DB as i64) as i32;
+                        if next != self.cfg.agc_target_db {
+                            self.cfg.agc_target_db = next;
+                            changed = true;
+                        } else {
+                            hit_bound = true;
+                        }
+                    }
+                    EditTarget::AgcAttackMs => {
+                        let cur = self.cfg.agc_attack_ms as i64;
+                        let next = (cur + step).clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32;
+                        if next != self.cfg.agc_attack_ms {
+                            self.cfg.agc_attack_ms = next;
+                            changed = true;
+                        } else {
+                            hit_bound = true;
+                        }
+                    }
+                    EditTarget::AgcReleaseMs => {
+                        let cur = self.cfg.agc_release_ms as i64;
+                        let next = (cur + step).clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32;
+                        if next != self.cfg.agc_release_ms {
+                            self.cfg.agc_release_ms = next;
+                            changed = true;
+                        } else {
+                            hit_bound = true;
+                        }
+                    }
+                    EditTarget::AgcMaxBoostDb => {
+                        let cur = self.cfg.agc_max_boost_db as i64;
+                        let next = (cur + step).clamp(MIN_AGC_GAIN_DB as i64, MAX_AGC_GAIN_DB as i64) as u32;
+                        if next != self.cfg.agc_max_boost_db {
+                            self.cfg.agc_max_boost_db = next;
+                            changed = true;
+                        } else {
+                            hit_bound = true;
+                        }
+                    }
+                    EditTarget::MasterVol => {
+                        let cur = self.master_vol as i64;
+                        let raw = (cur + step).clamp(0, 100) as u32;
+                        let next = crate::config::clamp_volume_with_limit(raw, &self.cfg);
+                        if next != self.master_vol {
+                            let dev_snap = self.selected_dev_id.clone();
+                            self.apply_user_master_vol(dev_snap.as_deref(), next);
+                            changed = true;
+                        } else {
+                            hit_bound = true;
+                        }
+                    }
+                    EditTarget::SessionVol(key) => {
+                        let cur_opt = self.sessions.iter().find(|ss| ss.key == *key).map(|ss| ss.volume);
+                        if let Some(cur) = cur_opt {
+                            let raw = (cur as i64 + step).clamp(0, 100) as u32;
+                            let next = crate::config::clamp_volume_with_limit(raw, &self.cfg);
+                            if next != cur {
+                                let k = key.clone();
+                                self.apply_session_vol_user(&k, next);
+                                changed = true;
+                            } else {
+                                hit_bound = true;
+                            }
+                        }
+                    }
+                }
+                if hit_bound {
+                    accum = 0.0;
+                }
+            }
+            self.drag = Some((
+                DragTarget::Scrub {
+                    target: scrub_target,
+                    start_x,
+                    last_x: pt.x,
+                    accum,
+                    moved: true,
+                },
+                trc,
+            ));
+            if changed {
+                unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
+            }
+            return;
+        }
         if let DragTarget::WindowMove(ox, oy) = target {
             let mut pt = Point::default();
             unsafe { GetCursorPos(&mut pt) };
@@ -4527,6 +4727,7 @@ impl AppState {
                 self.apply_session_vol_user(&key, vol);
             }
             DragTarget::AgcTarget
+            | DragTarget::Scrub { .. }
             | DragTarget::SessionScroll { .. }
             | DragTarget::WindowMove(_, _)
             | DragTarget::WindowResize { .. } => {}
@@ -5223,6 +5424,20 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                 Some((DragTarget::Master, _)) => {
                     st.resync_agc_baseline();
                 }
+                Some((DragTarget::Scrub { ref target, moved: true, .. }, _)) => match target {
+                    EditTarget::AgcTargetDb
+                    | EditTarget::AgcAttackMs
+                    | EditTarget::AgcReleaseMs
+                    | EditTarget::AgcMaxBoostDb => {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config scrub capture: {e}"));
+                        }
+                    }
+                    EditTarget::MasterVol => {
+                        st.resync_agc_baseline();
+                    }
+                    EditTarget::SessionVol(_) => {}
+                },
                 _ => {}
             }
             st.drag = None;
@@ -5248,7 +5463,18 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         e if (e & (RESIZE_LEFT | RESIZE_RIGHT)) != 0 => IDC_SIZEWE,
                         _ => IDC_SIZENS,
                     }
+                } else if matches!(st.drag, Some((DragTarget::Scrub { .. }, _))) {
+                    IDC_SIZEWE
                 } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                    let is_editing_this = st.active_edit.as_ref().map(|e| match (&e.target, &hit.kind) {
+                        (EditTarget::MasterVol, HitKind::MasterVolInput) => true,
+                        (EditTarget::SessionVol(a), HitKind::SessionVolInput(b)) => a == b,
+                        (EditTarget::AgcTargetDb, HitKind::AgcTargetInput) => true,
+                        (EditTarget::AgcAttackMs, HitKind::AgcAttackInput) => true,
+                        (EditTarget::AgcReleaseMs, HitKind::AgcReleaseInput) => true,
+                        (EditTarget::AgcMaxBoostDb, HitKind::AgcBoostInput) => true,
+                        _ => false,
+                    }).unwrap_or(false);
                     match hit.kind {
                         HitKind::HeaderDrag => IDC_SIZEALL,
                         HitKind::AgcTargetInput
@@ -5256,7 +5482,9 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         | HitKind::AgcReleaseInput
                         | HitKind::AgcBoostInput
                         | HitKind::MasterVolInput
-                        | HitKind::SessionVolInput(_) => IDC_IBEAM,
+                        | HitKind::SessionVolInput(_) => {
+                            if is_editing_this { IDC_IBEAM } else { IDC_SIZEWE }
+                        }
                         HitKind::HeaderAgc
                         | HitKind::HotkeyWarning
                         | HitKind::OpenSoundCpl
@@ -5424,12 +5652,36 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                             }
                         } else {
                             match hit_kind {
-                                HitKind::MasterVolInput => st.start_edit(EditTarget::MasterVol),
-                                HitKind::SessionVolInput(k) => st.start_edit(EditTarget::SessionVol(k)),
-                                HitKind::AgcTargetInput => st.start_edit(EditTarget::AgcTargetDb),
-                                HitKind::AgcAttackInput => st.start_edit(EditTarget::AgcAttackMs),
-                                HitKind::AgcReleaseInput => st.start_edit(EditTarget::AgcReleaseMs),
-                                HitKind::AgcBoostInput => st.start_edit(EditTarget::AgcMaxBoostDb),
+                                HitKind::MasterVolInput
+                                | HitKind::SessionVolInput(_)
+                                | HitKind::AgcTargetInput
+                                | HitKind::AgcAttackInput
+                                | HitKind::AgcReleaseInput
+                                | HitKind::AgcBoostInput => {
+                                    let target = match hit_kind {
+                                        HitKind::MasterVolInput => EditTarget::MasterVol,
+                                        HitKind::SessionVolInput(k) => EditTarget::SessionVol(k),
+                                        HitKind::AgcTargetInput => EditTarget::AgcTargetDb,
+                                        HitKind::AgcAttackInput => EditTarget::AgcAttackMs,
+                                        HitKind::AgcReleaseInput => EditTarget::AgcReleaseMs,
+                                        HitKind::AgcBoostInput => EditTarget::AgcMaxBoostDb,
+                                        _ => unreachable!(),
+                                    };
+                                    let mut pt = Point::default();
+                                    GetCursorPos(&mut pt);
+                                    let trc = st.hits[i].rc;
+                                    st.drag = Some((
+                                        DragTarget::Scrub {
+                                            target,
+                                            start_x: pt.x,
+                                            last_x: pt.x,
+                                            accum: 0.0,
+                                            moved: false,
+                                        },
+                                        trc,
+                                    ));
+                                    need_capture = true;
+                                }
                                 HitKind::AgcTargetSlider => {
                                     let trc = st.hits[i].rc;
                                     st.drag = Some((DragTarget::AgcTarget, trc));
@@ -5563,6 +5815,29 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                     Some((DragTarget::Master, _)) => {
                         st.resync_agc_baseline();
                     }
+                    Some((DragTarget::Scrub { ref target, moved, .. }, _)) => {
+                        if !moved {
+                            let t_click = target.clone();
+                            st.drag = None;
+                            st.pressed_idx = None;
+                            st.start_edit(t_click);
+                        } else {
+                            match target {
+                                EditTarget::AgcTargetDb
+                                | EditTarget::AgcAttackMs
+                                | EditTarget::AgcReleaseMs
+                                | EditTarget::AgcMaxBoostDb => {
+                                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                                        crate::config::append_log(&format!("[ERROR] save_config scrub end: {e}"));
+                                    }
+                                }
+                                EditTarget::MasterVol => {
+                                    st.resync_agc_baseline();
+                                }
+                                EditTarget::SessionVol(_) => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 let pressed_hit = if !was_dragging {
@@ -5694,7 +5969,6 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                     st.commit_edit();
                 }
                 let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
-                let step = st.cfg.volume_step as i32 * if delta > 0 { 1 } else { -1 };
                 let mut pt = Point {
                     x: (l as u32 & 0xFFFF) as i16 as i32,
                     y: ((l as u32 >> 16) & 0xFFFF) as i16 as i32,
@@ -5705,7 +5979,15 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                 for hit in &st.hits {
                     if in_rect(hit.rc, pt.x, pt.y) {
                         match &hit.kind {
-                            HitKind::AgcTargetSlider | HitKind::MasterSlider | HitKind::SessionSlider(_) => {
+                            HitKind::AgcTargetSlider
+                            | HitKind::AgcTargetInput
+                            | HitKind::AgcAttackInput
+                            | HitKind::AgcReleaseInput
+                            | HitKind::AgcBoostInput
+                            | HitKind::MasterSlider
+                            | HitKind::MasterVolInput
+                            | HitKind::SessionSlider(_)
+                            | HitKind::SessionVolInput(_) => {
                                 hit_kind_found = Some(hit.kind.clone());
                                 break;
                             }
@@ -5714,23 +5996,60 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                     }
                 }
                 if let Some(hk) = hit_kind_found {
+                    let notches = (delta.abs() / 120).max(1);
+                    let dir = if delta > 0 { 1 } else { -1 };
+                    let fine = GetKeyState(VK_SHIFT) < 0;
+                    let fast = GetKeyState(VK_CONTROL) < 0;
                     match hk {
-                        HitKind::AgcTargetSlider => {
-                            let d = if delta > 0 { 1 } else { -1 };
+                        HitKind::AgcTargetSlider | HitKind::AgcTargetInput => {
+                            let d = dir * notches * if fast { 3 } else { 1 };
                             st.cfg.agc_target_db = (st.cfg.agc_target_db + d).clamp(MIN_AGC_DB, MAX_AGC_DB);
                             st.schedule_debounced_save();
                             handled = true;
                         }
-                        HitKind::MasterSlider => {
-                            let next = (st.master_vol as i32 + step).clamp(0, 100) as u32;
+                        HitKind::AgcAttackInput => {
+                            let step_ms = if fine {
+                                1
+                            } else if fast {
+                                25
+                            } else if st.cfg.agc_attack_ms < 20 {
+                                2
+                            } else {
+                                5
+                            };
+                            let next = (st.cfg.agc_attack_ms as i32 + dir * notches * step_ms)
+                                .clamp(MIN_AGC_TIME_MS as i32, MAX_AGC_TIME_MS as i32) as u32;
+                            st.cfg.agc_attack_ms = next;
+                            st.schedule_debounced_save();
+                            handled = true;
+                        }
+                        HitKind::AgcReleaseInput => {
+                            let step_ms = if fine { 5 } else if fast { 100 } else { 25 };
+                            let next = (st.cfg.agc_release_ms as i32 + dir * notches * step_ms)
+                                .clamp(MIN_AGC_TIME_MS as i32, MAX_AGC_TIME_MS as i32) as u32;
+                            st.cfg.agc_release_ms = next;
+                            st.schedule_debounced_save();
+                            handled = true;
+                        }
+                        HitKind::AgcBoostInput => {
+                            let d = dir * notches * if fast { 5 } else { 1 };
+                            st.cfg.agc_max_boost_db = (st.cfg.agc_max_boost_db as i32 + d)
+                                .clamp(MIN_AGC_GAIN_DB as i32, MAX_AGC_GAIN_DB as i32) as u32;
+                            st.schedule_debounced_save();
+                            handled = true;
+                        }
+                        HitKind::MasterSlider | HitKind::MasterVolInput => {
+                            let s_step = if fine { 1 } else if fast { (st.cfg.volume_step as i32).max(1) * 2 } else { st.cfg.volume_step as i32 };
+                            let next = (st.master_vol as i32 + dir * notches * s_step).clamp(0, 100) as u32;
                             let dev_snap = st.selected_dev_id.clone();
                             st.apply_user_master_vol(dev_snap.as_deref(), next);
                             handled = true;
                         }
-                        HitKind::SessionSlider(key) => {
+                        HitKind::SessionSlider(key) | HitKind::SessionVolInput(key) => {
+                            let s_step = if fine { 1 } else if fast { (st.cfg.volume_step as i32).max(1) * 2 } else { st.cfg.volume_step as i32 };
                             let next_opt = st.sessions.iter().find(|s| s.key == key).map(|s| {
                                 crate::config::clamp_volume_with_limit(
-                                    (s.volume as i32 + step).clamp(0, 100) as u32,
+                                    (s.volume as i32 + dir * notches * s_step).clamp(0, 100) as u32,
                                     &st.cfg,
                                 )
                             });
@@ -6217,5 +6536,29 @@ mod tests {
         assert!(atten_factor_needs_sync(0.5, 0.5, 0.5, false));
         // Leveler/UI factor divergence must trigger sync.
         assert!(atten_factor_needs_sync(0.5, 0.5, 0.49, true));
+    }
+
+    #[test]
+    fn scrub_accumulator_handles_dpi_fine_fast_and_threshold() {
+        let mut acc = 0.0f32;
+        assert_eq!(advance_scrub_accum(&mut acc, 2, 1.0, 0.25, false, false), 0);
+        assert_eq!(advance_scrub_accum(&mut acc, 2, 1.0, 0.25, false, false), 1);
+        assert!(acc.abs() < 1e-5);
+
+        // 200% DPI keeps physical travel identical to 100%.
+        assert_eq!(advance_scrub_accum(&mut acc, 8, 2.0, 0.25, false, false), 1);
+
+        // Fine (Shift = 0.25x) and Fast (Ctrl = 4x).
+        assert_eq!(advance_scrub_accum(&mut acc, 4, 1.0, 1.0, true, false), 1);
+        assert_eq!(advance_scrub_accum(&mut acc, 2, 1.0, 1.0, false, true), 8);
+
+        // Adaptive ms rates scale smoothly across attack/release ranges.
+        assert_eq!(adaptive_ms_scrub_rate(40), 0.5);
+        assert_eq!(adaptive_ms_scrub_rate(300), 2.0);
+        assert_eq!(adaptive_ms_scrub_rate(1000), 5.0);
+        assert_eq!(adaptive_ms_scrub_rate(3000), 20.0);
+
+        assert_eq!(scrub_threshold_px(1.0), 4);
+        assert_eq!(scrub_threshold_px(1.5), 6);
     }
 }

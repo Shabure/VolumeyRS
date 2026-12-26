@@ -9,7 +9,10 @@ use crate::config::{
 use crate::gdiplus::GpCanvas;
 use crate::icons;
 use crate::theme::{apply_dwm_frame, effective_is_dark, Palette};
-use crate::ui::{clipboard_read_text, clipboard_write_text, measure_text_width};
+use crate::ui::{
+    adaptive_ms_scrub_rate, advance_scrub_accum, clipboard_read_text, clipboard_write_text,
+    measure_text_width, scrub_threshold_px,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
@@ -76,6 +79,7 @@ const VK_V: usize = 0x56;
 const VK_X: usize = 0x58;
 const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
+const IDC_SIZEWE: usize = 32644;
 const IDC_HAND: usize = 32649;
 const MF_STRING: u32 = 0x0000;
 const MF_CHECKED: u32 = 0x0008;
@@ -462,6 +466,128 @@ pub(crate) fn commit_stepper_text(cfg: &mut AppConfig, id: StepId, raw: &str) ->
     true
 }
 
+fn step_scrub_rate(cfg: &AppConfig, id: StepId) -> f32 {
+    match id {
+        StepId::VolumeStep | StepId::VolumeLimit => 0.50,
+        StepId::WindowWidth => 2.0,
+        StepId::ScreenIndex => 0.08,
+        StepId::OsdVIndent | StepId::OsdHIndent => 1.0,
+        StepId::OsdSec => 0.15,
+        StepId::AgcTargetDb | StepId::AgcGateDb => 0.25,
+        StepId::AgcMaxBoostDb | StepId::AgcMaxCutDb => 0.20,
+        StepId::AgcAttackMs => adaptive_ms_scrub_rate(cfg.agc_attack_ms),
+        StepId::AgcReleaseMs => adaptive_ms_scrub_rate(cfg.agc_release_ms),
+        StepId::AgcHoldMs => adaptive_ms_scrub_rate(cfg.agc_hold_ms),
+        StepId::AgcReturnMs => adaptive_ms_scrub_rate(cfg.agc_return_ms),
+    }
+}
+
+pub(crate) fn apply_step_scrub_delta(cfg: &mut AppConfig, id: StepId, step: i64) -> bool {
+    if step == 0 {
+        return false;
+    }
+    match id {
+        StepId::VolumeStep => {
+            let next = (cfg.volume_step as i64 + step).clamp(MIN_VOLUME_STEP as i64, MAX_VOLUME_STEP as i64) as u32;
+            let ch = next != cfg.volume_step;
+            cfg.volume_step = next;
+            ch
+        }
+        StepId::WindowWidth => {
+            let next = (cfg.window_width as i64 + step).clamp(MIN_WIN_WIDTH as i64, MAX_WIN_WIDTH as i64) as i32;
+            let ch = next != cfg.window_width;
+            cfg.window_width = next;
+            ch
+        }
+        StepId::ScreenIndex => {
+            let next = (cfg.selected_screen_index as i64 + step).clamp(0, MAX_SCREEN_INDEX as i64) as usize;
+            let ch = next != cfg.selected_screen_index;
+            cfg.selected_screen_index = next;
+            ch
+        }
+        StepId::OsdVIndent => {
+            let next = (cfg.osd_vertical_indent as i64 + step).clamp(0, MAX_OSD_INDENT as i64) as i32;
+            let ch = next != cfg.osd_vertical_indent;
+            cfg.osd_vertical_indent = next;
+            ch
+        }
+        StepId::OsdHIndent => {
+            let next = (cfg.osd_horizontal_indent as i64 + step).clamp(0, MAX_OSD_INDENT as i64) as i32;
+            let ch = next != cfg.osd_horizontal_indent;
+            cfg.osd_horizontal_indent = next;
+            ch
+        }
+        StepId::OsdSec => {
+            let next = (cfg.osd_display_sec as i64 + step).clamp(MIN_OSD_SEC as i64, MAX_OSD_SEC as i64) as u32;
+            let ch = next != cfg.osd_display_sec;
+            cfg.osd_display_sec = next;
+            ch
+        }
+        StepId::VolumeLimit => {
+            let next = (cfg.volume_limit as i64 + step).clamp(MIN_VOLUME_LIMIT as i64, MAX_VOLUME_LIMIT as i64) as u32;
+            let ch = next != cfg.volume_limit;
+            cfg.volume_limit = next;
+            ch
+        }
+        StepId::AgcTargetDb => {
+            let next = (cfg.agc_target_db as i64 + step).clamp(MIN_AGC_DB as i64, MAX_AGC_DB as i64) as i32;
+            let ch = next != cfg.agc_target_db;
+            cfg.agc_target_db = next;
+            ch
+        }
+        StepId::AgcMaxBoostDb => {
+            let next = (cfg.agc_max_boost_db as i64 + step).clamp(MIN_AGC_GAIN_DB as i64, MAX_AGC_GAIN_DB as i64) as u32;
+            let ch = next != cfg.agc_max_boost_db;
+            cfg.agc_max_boost_db = next;
+            ch
+        }
+        StepId::AgcMaxCutDb => {
+            let next = (cfg.agc_max_cut_db as i64 + step).clamp(MIN_AGC_GAIN_DB as i64, MAX_AGC_CUT_DB as i64) as u32;
+            let ch = next != cfg.agc_max_cut_db;
+            cfg.agc_max_cut_db = next;
+            ch
+        }
+        StepId::AgcAttackMs => {
+            let next = (cfg.agc_attack_ms as i64 + step).clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32;
+            let ch = next != cfg.agc_attack_ms;
+            cfg.agc_attack_ms = next;
+            ch
+        }
+        StepId::AgcReleaseMs => {
+            let next = (cfg.agc_release_ms as i64 + step).clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32;
+            let ch = next != cfg.agc_release_ms;
+            cfg.agc_release_ms = next;
+            ch
+        }
+        StepId::AgcGateDb => {
+            let next = (cfg.agc_gate_db as i64 + step).clamp(MIN_AGC_DB as i64, MAX_AGC_DB as i64) as i32;
+            let ch = next != cfg.agc_gate_db;
+            cfg.agc_gate_db = next;
+            ch
+        }
+        StepId::AgcHoldMs => {
+            let next = (cfg.agc_hold_ms as i64 + step).clamp(MIN_AGC_HOLD_MS as i64, MAX_AGC_HOLD_MS as i64) as u32;
+            let ch = next != cfg.agc_hold_ms;
+            cfg.agc_hold_ms = next;
+            ch
+        }
+        StepId::AgcReturnMs => {
+            let next = (cfg.agc_return_ms as i64 + step).clamp(MIN_AGC_TIME_MS as i64, MAX_AGC_TIME_MS as i64) as u32;
+            let ch = next != cfg.agc_return_ms;
+            cfg.agc_return_ms = next;
+            ch
+        }
+    }
+}
+
+struct StepScrub {
+    id: StepId,
+    start_x: i32,
+    last_x: i32,
+    accum: f32,
+    moved: bool,
+}
+
 #[derive(Clone, Copy)]
 enum EnumId {
     ThemeMode,
@@ -605,6 +731,7 @@ struct SettingsState {
     text_cursor: usize,
     text_sel_all: bool,
     editing_step: Option<(StepId, String, usize, bool)>,
+    step_scrub: Option<StepScrub>,
     hits: Vec<Hit>,
     hover_idx: Option<usize>,
     pressed_idx: Option<usize>,
@@ -755,6 +882,7 @@ pub(crate) fn open_settings_on_tab(
             text_cursor: 0,
             text_sel_all: false,
             editing_step: None,
+            step_scrub: None,
             hits: Vec::new(),
             hover_idx: None,
             pressed_idx: None,
@@ -1345,6 +1473,7 @@ impl SettingsState {
                 }
             };
 
+            let active_scrub_id = self.step_scrub.as_ref().filter(|ss| ss.moved).map(|ss| ss.id);
             let draw_stepper = |hits: &mut Vec<Hit>, y: i32, label: &str, val_str: &str, id: StepId, editing_step: Option<&(StepId, String, usize, bool)>| {
                 if row_vis(y) {
                     Self::draw_text(mem_dc, label, Rect { left: lx, top: y, right: rx - sc(144), bottom: y + row_h }, pal.text.colorref(), DT_LEFT | DT_END_ELLIPSIS);
@@ -1355,6 +1484,7 @@ impl SettingsState {
                     let v_idx = push_clipped(hits, b_val, HitAction::EditStepper(id));
                     let p_idx = push_clipped(hits, b_plus, HitAction::StepField(id, 1));
                     let active_edit = editing_step.filter(|(eid, _, _, _)| *eid == id);
+                    let v_scrub = active_scrub_id == Some(id);
                     let v_hov = v_idx.is_some() && hover_idx == v_idx;
                     if let Some(ref g) = gp {
                         for (rc_b, idx_b) in [(b_minus, m_idx), (b_plus, p_idx)] {
@@ -1370,6 +1500,9 @@ impl SettingsState {
                             if *sel_all {
                                 g.fill_round_rect((b_val.left + 2) as f32, (b_val.top + 2) as f32, (b_val.right - b_val.left - 4) as f32, (b_val.bottom - b_val.top - 4) as f32, sc(4) as f32, pal.accent_soft.argb(255));
                             }
+                            g.stroke_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, 1.3, pal.accent.argb(255));
+                        } else if v_scrub {
+                            g.fill_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, pal.accent_soft.argb(255));
                             g.stroke_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, 1.3, pal.accent.argb(255));
                         } else if v_hov {
                             g.fill_round_rect(b_val.left as f32, b_val.top as f32, (b_val.right - b_val.left) as f32, (b_val.bottom - b_val.top) as f32, sc(5) as f32, pal.header_btn_hover.argb(220));
@@ -2184,6 +2317,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 st.focused_text = None;
                 st.text_sel_all = false;
                 st.reset_confirm = false;
+                st.step_scrub = None;
                 if st.editing_step.is_some() {
                     st.commit_active_step();
                 }
@@ -2194,6 +2328,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         WM_CAPTURECHANGED => {
             let st = &mut *SETTINGS;
             st.scroll_drag = None;
+            st.step_scrub = None;
             st.pressed_idx = None;
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -2226,9 +2361,18 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 let mut pt = Point::default();
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                let cid = if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                let cid = if st.step_scrub.is_some() {
+                    IDC_SIZEWE
+                } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
                     match hit.action {
-                        HitAction::FocusText(_) | HitAction::EditStepper(_) => IDC_IBEAM,
+                        HitAction::FocusText(_) => IDC_IBEAM,
+                        HitAction::EditStepper(id) => {
+                            if st.editing_step.as_ref().is_some_and(|(eid, _, _, _)| *eid == id) {
+                                IDC_IBEAM
+                            } else {
+                                IDC_SIZEWE
+                            }
+                        }
                         _ => IDC_HAND,
                     }
                 } else {
@@ -2263,6 +2407,40 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 let ns = (frac * (st.max_scroll as f32)).round() as i32;
                 if ns != st.scroll_y {
                     st.scroll_y = ns.clamp(0, st.max_scroll);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
+            if st.step_scrub.is_some() {
+                let mut pt = Point::default();
+                GetCursorPos(&mut pt);
+                let s = st.scale();
+                let fine = GetKeyState(VK_SHIFT) < 0;
+                let fast = GetKeyState(VK_CONTROL) < 0;
+                let mut changed = false;
+                if let Some(ref mut sc) = st.step_scrub {
+                    if !sc.moved {
+                        if (pt.x - sc.start_x).abs() >= scrub_threshold_px(s) {
+                            sc.moved = true;
+                            sc.last_x = pt.x;
+                            sc.accum = 0.0;
+                            changed = true;
+                        }
+                    } else {
+                        let dx = pt.x - sc.last_x;
+                        sc.last_x = pt.x;
+                        let rate = step_scrub_rate(&st.draft, sc.id);
+                        let step = advance_scrub_accum(&mut sc.accum, dx, s, rate, fine, fast);
+                        if step != 0 {
+                            if apply_step_scrub_delta(&mut st.draft, sc.id, step) {
+                                changed = true;
+                            } else {
+                                sc.accum = 0.0;
+                            }
+                        }
+                    }
+                }
+                if changed {
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 return 0;
@@ -2302,7 +2480,31 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                             st.scroll_y = ((frac * (st.max_scroll as f32)).round() as i32).clamp(0, st.max_scroll);
                             need_capture = true;
                         }
-                        HitAction::EditStepper(_) | HitAction::FocusText(_) => {
+                        HitAction::EditStepper(id) => {
+                            let same_edit = st.editing_step.as_ref().is_some_and(|(eid, _, _, _)| *eid == id);
+                            if same_edit {
+                                let _ = st.handle_action(act);
+                            } else {
+                                if st.editing_step.is_some() {
+                                    st.commit_active_step();
+                                }
+                                st.focused_text = None;
+                                st.text_sel_all = false;
+                                st.recording = None;
+                                st.reset_confirm = false;
+                                let mut pt = Point::default();
+                                GetCursorPos(&mut pt);
+                                st.step_scrub = Some(StepScrub {
+                                    id,
+                                    start_x: pt.x,
+                                    last_x: pt.x,
+                                    accum: 0.0,
+                                    moved: false,
+                                });
+                                need_capture = true;
+                            }
+                        }
+                        HitAction::FocusText(_) => {
                             let _ = st.handle_action(act);
                         }
                         _ => {}
@@ -2329,9 +2531,17 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 let x = (l as u32 & 0xFFFF) as i16 as i32;
                 let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
                 let was_scrolling = st.scroll_drag.take().is_some();
+                let scrub_opt = st.step_scrub.take();
                 let pressed_pos = st.pressed_idx.take();
                 let mut pa = None;
-                if !was_scrolling {
+                let mut was_scrubbing = false;
+                if let Some(sc) = scrub_opt {
+                    was_scrubbing = true;
+                    if !sc.moved {
+                        let _ = st.handle_action(HitAction::EditStepper(sc.id));
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                } else if !was_scrolling {
                     if let Some(pos) = pressed_pos {
                         if let Some(hit) = st.hits.get(pos) {
                             if in_rect(hit.rc, x, y) {
@@ -2344,7 +2554,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     }
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
-                (was_scrolling, pa)
+                (was_scrolling || was_scrubbing, pa)
             };
             if need_release {
                 ReleaseCapture();
@@ -2856,5 +3066,24 @@ mod tests {
         assert!(!commit_stepper_text(&mut cfg, StepId::AgcTargetDb, "-"));
         assert!(!commit_stepper_text(&mut cfg, StepId::VolumeStep, "abc"));
         assert_eq!(cfg.volume_step, 45);
+    }
+
+    #[test]
+    fn apply_step_scrub_delta_respects_bounds_and_updates_values() {
+        let mut cfg = AppConfig::default();
+        assert!(apply_step_scrub_delta(&mut cfg, StepId::AgcMaxCutDb, 100));
+        assert_eq!(cfg.agc_max_cut_db, MAX_AGC_CUT_DB);
+        assert!(!apply_step_scrub_delta(&mut cfg, StepId::AgcMaxCutDb, 5));
+
+        assert!(apply_step_scrub_delta(&mut cfg, StepId::AgcTargetDb, 50));
+        assert_eq!(cfg.agc_target_db, 0);
+        assert!(!apply_step_scrub_delta(&mut cfg, StepId::AgcTargetDb, 1));
+
+        assert!(apply_step_scrub_delta(&mut cfg, StepId::AgcAttackMs, -1000));
+        assert_eq!(cfg.agc_attack_ms, MIN_AGC_TIME_MS);
+        assert!(apply_step_scrub_delta(&mut cfg, StepId::AgcAttackMs, 25));
+        assert_eq!(cfg.agc_attack_ms, 26);
+
+        assert!(!apply_step_scrub_delta(&mut cfg, StepId::AgcReleaseMs, 0));
     }
 }

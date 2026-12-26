@@ -2,7 +2,7 @@
 
 Lightweight native Rust port and alternative to **Volumey** - a fast Windows volume mixer, per-app volume control, audio device switcher, global hotkey manager, and OSD overlay built on pure Win32 API, WASAPI, IPolicyConfig, and GDI+ with zero external Rust crates.
 
-- Single portable executable: `~766 KB` (`784,384` bytes, no installer)
+- Single portable executable: `~774 KB` (`792,576` bytes, no installer)
 - Memory footprint: `~5-12 MB` RAM, `0 ms` idle CPU (event-driven WASAPI callbacks)
 - Dependencies: built-in Windows system DLLs only (no .NET, no WPF, no extra runtime)
 - Config: portable `volumey_rs.ini` next to the `.exe` (auto-fallback to `%APPDATA%\VolumeyRS\`)
@@ -14,16 +14,16 @@ Lightweight native Rust port and alternative to **Volumey** - a fast Windows vol
 Get the latest single-file release (no installer required):
 
 - Latest release page: https://github.com/Shabure/VolumeyRS/releases/latest
-- Direct download (`v1.3.0`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.0/volumey-rs.exe
+- Direct download (`v1.3.1`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.1/volumey-rs.exe
 
-SHA-256 (`v1.3.0`): `dd5e62110d2fbd61def947a7e11499e931af9c67624861a82e8194cbe1e05e8e`
+SHA-256 (`v1.3.1`): `464ad58ca25242b1545aa64d5ea740b3d43540772c36583987be7ddf20bf9fad`
 
 ## Comparison: Original Volumey vs volumey-rs
 
 | Feature | Original Volumey | volumey-rs |
 | --- | --- | --- |
 | Stack / runtime | C# / WPF / .NET | Pure Rust (Win32, WASAPI, GDI+) |
-| Distribution | Installer / multi-file app | Single portable `.exe` (`~766 KB`) |
+| Distribution | Installer / multi-file app | Single portable `.exe` (`~774 KB`) |
 | RAM usage | Higher (.NET / WPF runtime) | `~5-12 MB` |
 | External dependencies | .NET runtime / NuGet packages | Zero external crates, Windows DLLs only |
 | Config storage | App settings | Portable `volumey_rs.ini` + `%APPDATA%` fallback |
@@ -35,7 +35,7 @@ SHA-256 (`v1.3.0`): `dd5e62110d2fbd61def947a7e11499e931af9c67624861a82e8194cbe1e
 - **Event-driven WASAPI backend**: native `IMMNotificationClient`, `IAudioEndpointVolumeCallback`, and `IAudioSessionNotification` callbacks with cached `IMMDeviceEnumerator` (service-error-only retry), GDI `FontCache`/`BackBuffer`/`Palette` caching, and `0 ms` idle background CPU (no 24/7 polling timer).
 - **Per-session K-weighted LUFS Loopback Auto-Leveler (`v1.3.0`)**: click "Leveler" / "Выровнять" (or use tray menu/hotkey) to open the inline dynamics strip powered by real-time ITU-R BS.1770 K-weighting over WASAPI loopback. Downward ducking acts strictly on per-app `ISimpleAudioVolume` handles (keeping the system Master volume untouched by default); opt-in Master boost is activated only when `Max boost > 0 dB` (`agc_schema=2` safely migrates legacy configs). Shows live status ("Ducking (-6 dB) (LUFS)" / "Waiting for audio..."), live orange attenuation bar on active apps, one-click speed presets (Fast / Mid / Smooth), draggable target slider with `-36/-24/-12 dB` ticks and zero dead zones, plus exposed Attack, Release, Gate, Hold, Return, Max boost, and Max cut (physical `-40 dB` cap matching `MIN_ATTEN_FACTOR=0.01`).
 - **Windows Loudness Equalization detector**: read-only `FxProperties` registry detection highlights active native Windows audio enhancements directly in the Leveler strip and links straight to the Playback tab (`mmsys.cpl,,0`).
-- **Click-to-type numeric editing**: click any numeric readout in the popup (Master %, session %, Target dB, Attack/Release ms, Boost dB) or in Settings steppers to type custom values directly without artificial dead zones.
+- **Click-to-type, drag-to-scrub & mouse wheel numeric editing (`v1.3.1`)**: on any numeric readout in the popup (Master %, session %, Target dB, Attack/Release ms, Boost dB) and on all 15 Settings steppers, click (`< 4 px`) to type custom values directly without artificial dead zones, hold and drag horizontally (`<->` cursor, `Shift` fine `0.25x`, `Ctrl` fast `4x`, adaptive ms scaling) to scrub smoothly, or scroll the mouse wheel over a chip to adjust values (`Shift`/`Ctrl` supported).
 - **Real & custom device icons**: native Windows endpoint icons from `mmres.dll` (`PKEY_DeviceClass_IconPath` / FormFactor) shown in both the mixer and tray (with red mute badge overlay), plus per-device preset or custom `.ico` file picker in Settings.
 - **Audio device switcher**: click any output device or cycle through selected playback devices (case-insensitive ID matching, strict ID lookup without substring hijacking) with a global hotkey and `^` / `v` reorder buttons in Settings.
 - **Smart audio controls**: preserve channel balance, maximum volume limit (overshoot-guarded during AGC boost calibration), volume sync across apps/windows, mouse wheel scrolling on sliders.
@@ -62,7 +62,7 @@ Output binary: `target\release\volumey-rs.exe`.
 
 **volumey-rs** - легкий **Volumey на Rust**, нативный **микшер громкости Windows** и **переключатель аудиоустройств** без установщика, .NET и сторонних зависимостей. Позволяет регулировать **громкость каждого приложения**, выравнивать громкость по **LUFS через WASAPI loopback**, переключать вывод звука по **горячим клавишам**, отображать OSD-уведомления и работать прямо из системного трея.
 
-- Размер бинарника: около 766 KB (`784,384` байт, один файл `volumey-rs.exe`)
+- Размер бинарника: около 774 KB (`792,576` байт, один файл `volumey-rs.exe`)
 - Потребление RAM/CPU: около 5-12 MB RAM, `0 мс` фонового CPU (event-driven WASAPI)
 - Зависимости: только встроенные системные DLL Windows (чистый Rust, без внешних крейтов)
 
@@ -83,7 +83,7 @@ Output binary: `target\release\volumey-rs.exe`.
 - Event-driven WASAPI без фонового поллинга: нативные COM-коллбэки `IMMNotificationClient`, `IAudioEndpointVolumeCallback`, `IAudioSessionNotification`, кэш `IMMDeviceEnumerator` (пересоздание только при сбое аудиосервиса/RPC) и GDI `FontCache`/`BackBuffer`/`Palette` (мгновенная реакция, 0 таймеров опроса в фоне).
 - Посессионное выравнивание громкости по LUFS через WASAPI loopback (`v1.3.0`): кнопка "Выровнять" (плюс меню трея и хоткей) раскрывает панель динамики с фильтром взвешивания ITU-R BS.1770. По умолчанию ослабление применяется строго к сессиям приложений через `ISimpleAudioVolume`, не дергая системный ползунок Master; усиление Master включается только явно при `Буст > 0 дБ` (`agc_schema=2` безопасно мигрирует старые конфиги). Доступны пресеты скорости (`Быстро` / `Средне` / `Плавно`), ползунок цели с метками `-36/-24/-12 дБ`, настройка атаки, релиза, порога тишины (Gate), удержания паузы (Hold), плавного возврата (Return), макс. усиления и макс. ослабления (физический потолок `-40 дБ`, соответствующий `MIN_ATTEN_FACTOR=0.01`).
 - Автодетектор Windows Loudness Equalization: read-only проверка `FxProperties` предупреждает о конфликтующем системном эффекте и открывает сразу вкладку "Воспроизведение" (`mmsys.cpl,,0`).
-- Прямой ввод любых чисел кликом по значению в попапе (%, цель дБ, атака/релиз мс, буст дБ) и в степперах окна настроек без искусственных ограничений и мертвых зон.
+- Прямой ввод, drag-to-scrub и колесико мыши на числах (`v1.3.1`): на любом числовом чипе в попапе (%, цель дБ, атака/релиз мс, буст дБ) и на всех 15 степперах в настройках короткий клик (`< 4 px`) открывает ручной ввод без искусственных ограничений, удержание и перетаскивание влево/вправо (курсор `<->`, `Shift` - точно `0.25x`, `Ctrl` - быстро `4x`, адаптивный шаг по мс) плавно меняет значение, а колесико мыши над чипом крутит его (с учетом `Shift`/`Ctrl`).
 - Реальные Windows-иконки устройств из `mmres.dll` (`PKEY_DeviceClass_IconPath` / FormFactor) в микшере и в трее (с красным бейджем mute), а также выбор пресета или своего `.ico` файла для каждого устройства в настройках.
 - Чистый тултип трея формата `Имя устройства: XX%` (и локализованный статус при отсутствии устройств).
 - Автопозиционирование микшера на мониторе курсора и у любого края панели задач (снизу, сверху, слева, справа), корректный Per-Monitor DPI.
