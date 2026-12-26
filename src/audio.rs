@@ -1,10 +1,13 @@
 use crate::config::{AppConfig, CycleDeviceEntry};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Guid {
     pub data1: u32,
     pub data2: u16,
@@ -13,6 +16,7 @@ pub struct Guid {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 struct PropertyKey {
     fmtid: Guid,
     pid: u32,
@@ -38,6 +42,43 @@ const VT_UI4: u16 = 19;
 const VT_LPWSTR: u16 = 31;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const E_NOTFOUND: i32 = 0x8007_0490u32 as i32;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+
+pub const AUDIO_EV_DEVICES: u32 = 1;
+pub const AUDIO_EV_DEFAULT: u32 = 2;
+pub const AUDIO_EV_SESSIONS: u32 = 4;
+
+pub const OUR_EVENT_CONTEXT: Guid = Guid {
+    data1: 0x7A4F9E21,
+    data2: 0x3C8B,
+    data3: 0x4D1E,
+    data4: [0x9F, 0x22, 0x6A, 0x84, 0xC1, 0x05, 0xB3, 0xE7],
+};
+
+const IID_I_UNKNOWN: Guid = Guid {
+    data1: 0x00000000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IMM_NOTIFICATION_CLIENT: Guid = Guid {
+    data1: 0x7991EEC9,
+    data2: 0x7E89,
+    data3: 0x4D85,
+    data4: [0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0],
+};
+const IID_I_AUDIO_ENDPOINT_VOLUME_CALLBACK: Guid = Guid {
+    data1: 0x657804FA,
+    data2: 0xD6AD,
+    data3: 0x4496,
+    data4: [0x8A, 0x60, 0x35, 0x27, 0x52, 0xAF, 0x4F, 0x89],
+};
+const IID_I_AUDIO_SESSION_NOTIFICATION: Guid = Guid {
+    data1: 0x641DD20B,
+    data2: 0x4D41,
+    data3: 0x49CC,
+    data4: [0xAB, 0xA3, 0x17, 0x4B, 0x94, 0x77, 0xBB, 0x08],
+};
 
 const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
     data1: 0xBCDE0395,
@@ -157,6 +198,7 @@ extern "system" {
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
 }
 
 pub struct ComPtr(*mut c_void);
@@ -284,6 +326,41 @@ fn create_enumerator() -> Result<ComPtr, i32> {
     unsafe { ComPtr::from_raw(raw).ok_or(-1) }
 }
 
+thread_local! {
+    static CACHED_ENUM: RefCell<Option<ComPtr>> = const { RefCell::new(None) };
+    static PID_EXE_CACHE: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+}
+
+fn with_enumerator<T, F>(mut f: F) -> Result<T, i32>
+where
+    F: FnMut(&ComPtr) -> Result<T, i32>,
+{
+    let first = CACHED_ENUM.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            *opt = Some(create_enumerator()?);
+        }
+        let en = opt.as_ref().unwrap();
+        f(en)
+    });
+    if first.is_ok() {
+        return first;
+    }
+    // Retry once with a fresh enumerator in case the audio service restarted.
+    let fresh = create_enumerator()?;
+    let res = f(&fresh);
+    if res.is_ok() {
+        CACHED_ENUM.with(|cell| {
+            *cell.borrow_mut() = Some(fresh);
+        });
+    }
+    res
+}
+
+pub fn clear_pid_exe_cache() {
+    PID_EXE_CACHE.with(|cell| cell.borrow_mut().clear());
+}
+
 unsafe fn get_default_endpoint(en: &ComPtr) -> Result<ComPtr, i32> {
     type FnGetDef = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32;
     let func: FnGetDef = std::mem::transmute(en.vtbl(4));
@@ -404,29 +481,30 @@ pub struct AgcHandle {
 
 impl AgcHandle {
     pub fn open_default() -> Result<Self, i32> {
-        let en = create_enumerator()?;
-        let dev = unsafe { get_default_endpoint(&en)? };
-        let id = unsafe { device_id(&dev)? };
-        let ep = unsafe { activate_endpoint_volume(&dev)? };
-        let meter = unsafe { activate_audio_meter(&dev)? };
-        let mut min_db = -65.25f32;
-        let mut max_db = 0.0f32;
-        let mut inc_db = 0.0f32;
-        unsafe {
-            type FnRange = unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> i32;
-            let get_range: FnRange = std::mem::transmute(ep.vtbl(16));
-            let _ = get_range(ep.0, &mut min_db, &mut max_db, &mut inc_db);
-        }
-        if !min_db.is_finite() || !max_db.is_finite() || max_db <= min_db {
-            min_db = -65.25;
-            max_db = 0.0;
-        }
-        Ok(Self {
-            device_id: id,
-            ep,
-            meter,
-            min_db,
-            max_db,
+        with_enumerator(|en| {
+            let dev = unsafe { get_default_endpoint(en)? };
+            let id = unsafe { device_id(&dev)? };
+            let ep = unsafe { activate_endpoint_volume(&dev)? };
+            let meter = unsafe { activate_audio_meter(&dev)? };
+            let mut min_db = -65.25f32;
+            let mut max_db = 0.0f32;
+            let mut inc_db = 0.0f32;
+            unsafe {
+                type FnRange = unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> i32;
+                let get_range: FnRange = std::mem::transmute(ep.vtbl(16));
+                let _ = get_range(ep.0, &mut min_db, &mut max_db, &mut inc_db);
+            }
+            if !min_db.is_finite() || !max_db.is_finite() || max_db <= min_db {
+                min_db = -65.25;
+                max_db = 0.0;
+            }
+            Ok(Self {
+                device_id: id,
+                ep,
+                meter,
+                min_db,
+                max_db,
+            })
         })
     }
 
@@ -468,7 +546,7 @@ impl AgcHandle {
         let target = db.clamp(self.min_db, self.max_db);
         let hr = unsafe {
             let func: FnSetDb = std::mem::transmute(self.ep.vtbl(6));
-            func(self.ep.0, target, ptr::null())
+            func(self.ep.0, target, &OUR_EVENT_CONTEXT)
         };
         if hr < 0 { Err(hr) } else { Ok(()) }
     }
@@ -477,7 +555,7 @@ impl AgcHandle {
         type FnSetScalar = unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32;
         let hr = unsafe {
             let func: FnSetScalar = std::mem::transmute(self.ep.vtbl(7));
-            func(self.ep.0, scalar.clamp(0.0, 1.0), ptr::null())
+            func(self.ep.0, scalar.clamp(0.0, 1.0), &OUR_EVENT_CONTEXT)
         };
         if hr < 0 { Err(hr) } else { Ok(()) }
     }
@@ -516,14 +594,14 @@ unsafe fn endpoint_set_vol(ep: &ComPtr, vol_0_100: u32) -> Result<(), i32> {
     type FnSetScalar = unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32;
     let sv: FnSetScalar = std::mem::transmute(ep.vtbl(7));
     let lvl = (vol_0_100.min(100) as f32) / 100.0;
-    let hr = sv(ep.0, lvl, ptr::null());
+    let hr = sv(ep.0, lvl, &OUR_EVENT_CONTEXT);
     if hr < 0 { Err(hr) } else { Ok(()) }
 }
 
 unsafe fn endpoint_set_mute(ep: &ComPtr, muted: bool) -> Result<(), i32> {
     type FnSetMute = unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32;
     let sm: FnSetMute = std::mem::transmute(ep.vtbl(14));
-    let hr = sm(ep.0, if muted { 1 } else { 0 }, ptr::null());
+    let hr = sm(ep.0, if muted { 1 } else { 0 }, &OUR_EVENT_CONTEXT);
     if hr < 0 { Err(hr) } else { Ok(()) }
 }
 
@@ -607,7 +685,7 @@ unsafe fn sav_set_mute(sav: &ComPtr, muted: bool) -> Result<(), i32> {
     if hr < 0 { Err(hr) } else { Ok(()) }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
@@ -619,7 +697,7 @@ pub struct AudioDevice {
     pub form_factor: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSession {
     pub key: String,
     pub display_name: String,
@@ -637,12 +715,13 @@ fn is_music_app_match(key: &str, exe: &str, music_app_name: &str) -> bool {
 }
 
 fn sort_sessions_for_display(items: &mut [AudioSession]) {
+    // Keep row positions stable when apps start/stop playing audio (no active-flag reordering).
     items.sort_by(|a, b| {
-        b.active
-            .cmp(&a.active)
-            .then_with(|| a.is_system_sounds.cmp(&b.is_system_sounds))
+        a.is_system_sounds
+            .cmp(&b.is_system_sounds)
             .then_with(|| b.is_music.cmp(&a.is_music))
             .then_with(|| unicode_key(&a.display_name).cmp(&unicode_key(&b.display_name)))
+            .then_with(|| a.key.cmp(&b.key))
     });
 }
 
@@ -663,11 +742,11 @@ impl DragCache {
     pub fn build(dev_id_opt: Option<&str>) -> Self {
         let mut master_ep = None;
         let mut session_savs: BTreeMap<String, Vec<ComPtr>> = BTreeMap::new();
-        if let Ok(en) = create_enumerator() {
+        let _ = with_enumerator(|en| {
             let dev_res = unsafe {
                 match dev_id_opt {
-                    Some(id) if !id.is_empty() => get_endpoint_by_id(&en, id),
-                    _ => get_default_endpoint(&en),
+                    Some(id) if !id.is_empty() => get_endpoint_by_id(en, id),
+                    _ => get_default_endpoint(en),
                 }
             };
             if let Ok(dev) = dev_res {
@@ -678,7 +757,8 @@ impl DragCache {
                     }
                 });
             }
-        }
+            Ok(())
+        });
         Self {
             master_ep,
             session_savs,
@@ -722,56 +802,57 @@ impl DragCache {
 }
 
 pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
-    let en = create_enumerator()?;
-    let def_id = unsafe { get_default_endpoint(&en).and_then(|d| device_id(&d)).unwrap_or_default() };
-    type FnEnum = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
-    type FnCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-    type FnItem = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    with_enumerator(|en| {
+        let def_id = unsafe { get_default_endpoint(en).and_then(|d| device_id(&d)).unwrap_or_default() };
+        type FnEnum = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
+        type FnCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        type FnItem = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
 
-    let mut out = Vec::new();
-    unsafe {
-        let enum_fn: FnEnum = std::mem::transmute(en.vtbl(3));
-        let mut col_raw: *mut c_void = ptr::null_mut();
-        let hr = enum_fn(en.0, E_RENDER, DEVICE_STATE_ACTIVE, &mut col_raw);
-        if hr < 0 {
-            return Err(hr);
-        }
-        let Some(col) = ComPtr::from_raw(col_raw) else {
-            return Ok(out);
-        };
-        let cnt_fn: FnCount = std::mem::transmute(col.vtbl(3));
-        let item_fn: FnItem = std::mem::transmute(col.vtbl(4));
-        let mut cnt = 0u32;
-        if cnt_fn(col.0, &mut cnt) < 0 {
-            return Ok(out);
-        }
-        for i in 0..cnt {
-            let mut dev_raw: *mut c_void = ptr::null_mut();
-            if item_fn(col.0, i, &mut dev_raw) < 0 {
-                continue;
+        let mut out = Vec::new();
+        unsafe {
+            let enum_fn: FnEnum = std::mem::transmute(en.vtbl(3));
+            let mut col_raw: *mut c_void = ptr::null_mut();
+            let hr = enum_fn(en.0, E_RENDER, DEVICE_STATE_ACTIVE, &mut col_raw);
+            if hr < 0 {
+                return Err(hr);
             }
-            let Some(dev) = ComPtr::from_raw(dev_raw) else {
-                continue;
+            let Some(col) = ComPtr::from_raw(col_raw) else {
+                return Ok(out);
             };
-            let Ok(id) = device_id(&dev) else { continue };
-            let (name, icon_path, form_factor) = device_properties(&dev);
-            let glyph = classify_device_glyph_ex(&name, form_factor, &icon_path);
-            let (vol, muted) = activate_endpoint_volume(&dev)
-                .map(|ep| endpoint_get_vol_mute(&ep))
-                .unwrap_or((0, false));
-            out.push(AudioDevice {
-                is_default: id == def_id,
-                id,
-                name,
-                volume: vol,
-                muted,
-                glyph,
-                icon_path,
-                form_factor,
-            });
+            let cnt_fn: FnCount = std::mem::transmute(col.vtbl(3));
+            let item_fn: FnItem = std::mem::transmute(col.vtbl(4));
+            let mut cnt = 0u32;
+            if cnt_fn(col.0, &mut cnt) < 0 {
+                return Ok(out);
+            }
+            for i in 0..cnt {
+                let mut dev_raw: *mut c_void = ptr::null_mut();
+                if item_fn(col.0, i, &mut dev_raw) < 0 {
+                    continue;
+                }
+                let Some(dev) = ComPtr::from_raw(dev_raw) else {
+                    continue;
+                };
+                let Ok(id) = device_id(&dev) else { continue };
+                let (name, icon_path, form_factor) = device_properties(&dev);
+                let glyph = classify_device_glyph_ex(&name, form_factor, &icon_path);
+                let (vol, muted) = activate_endpoint_volume(&dev)
+                    .map(|ep| endpoint_get_vol_mute(&ep))
+                    .unwrap_or((0, false));
+                out.push(AudioDevice {
+                    is_default: id == def_id,
+                    id,
+                    name,
+                    volume: vol,
+                    muted,
+                    glyph,
+                    icon_path,
+                    form_factor,
+                });
+            }
         }
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 pub fn set_default_device(dev_id: &str) -> Result<(), i32> {
@@ -838,28 +919,30 @@ pub fn cycle_device(configured: &[CycleDeviceEntry]) -> Result<AudioDevice, Stri
 }
 
 pub fn get_master_volume_mute(dev_id_opt: Option<&str>) -> Result<(u32, bool), i32> {
-    let en = create_enumerator()?;
-    let dev = unsafe {
-        match dev_id_opt {
-            Some(id) if !id.is_empty() => get_endpoint_by_id(&en, id)?,
-            _ => get_default_endpoint(&en)?,
-        }
-    };
-    let ep = unsafe { activate_endpoint_volume(&dev)? };
-    Ok(unsafe { endpoint_get_vol_mute(&ep) })
+    with_enumerator(|en| {
+        let dev = unsafe {
+            match dev_id_opt {
+                Some(id) if !id.is_empty() => get_endpoint_by_id(en, id)?,
+                _ => get_default_endpoint(en)?,
+            }
+        };
+        let ep = unsafe { activate_endpoint_volume(&dev)? };
+        Ok(unsafe { endpoint_get_vol_mute(&ep) })
+    })
 }
 
 pub fn set_master_volume(dev_id_opt: Option<&str>, vol_0_100: u32, cfg: &AppConfig) -> Result<(), i32> {
-    let en = create_enumerator()?;
-    let dev = unsafe {
-        match dev_id_opt {
-            Some(id) if !id.is_empty() => get_endpoint_by_id(&en, id)?,
-            _ => get_default_endpoint(&en)?,
-        }
-    };
     let clamped = crate::config::clamp_volume_with_limit(vol_0_100, cfg);
-    let ep = unsafe { activate_endpoint_volume(&dev)? };
-    unsafe { endpoint_set_vol(&ep, clamped) }
+    with_enumerator(|en| {
+        let dev = unsafe {
+            match dev_id_opt {
+                Some(id) if !id.is_empty() => get_endpoint_by_id(en, id)?,
+                _ => get_default_endpoint(en)?,
+            }
+        };
+        let ep = unsafe { activate_endpoint_volume(&dev)? };
+        unsafe { endpoint_set_vol(&ep, clamped) }
+    })
 }
 
 pub fn step_master_volume(dev_id_opt: Option<&str>, delta: i32, cfg: &AppConfig) -> Result<(u32, bool), i32> {
@@ -871,39 +954,61 @@ pub fn step_master_volume(dev_id_opt: Option<&str>, delta: i32, cfg: &AppConfig)
 }
 
 pub fn toggle_master_mute(dev_id_opt: Option<&str>) -> Result<bool, i32> {
-    let en = create_enumerator()?;
-    let dev = unsafe {
-        match dev_id_opt {
-            Some(id) if !id.is_empty() => get_endpoint_by_id(&en, id)?,
-            _ => get_default_endpoint(&en)?,
-        }
-    };
-    let ep = unsafe { activate_endpoint_volume(&dev)? };
-    let (_, muted) = unsafe { endpoint_get_vol_mute(&ep) };
-    let next = !muted;
-    unsafe { endpoint_set_mute(&ep, next)? };
-    Ok(next)
+    with_enumerator(|en| {
+        let dev = unsafe {
+            match dev_id_opt {
+                Some(id) if !id.is_empty() => get_endpoint_by_id(en, id)?,
+                _ => get_default_endpoint(en)?,
+            }
+        };
+        let ep = unsafe { activate_endpoint_volume(&dev)? };
+        let (_, muted) = unsafe { endpoint_get_vol_mute(&ep) };
+        let next = !muted;
+        unsafe { endpoint_set_mute(&ep, next)? };
+        Ok(next)
+    })
 }
 
 fn process_exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    unsafe {
+    if let Some(hit) = PID_EXE_CACHE.with(|c| c.borrow().get(&pid).cloned()) {
+        return Some(hit);
+    }
+    let resolved = unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
-        let mut sz = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz);
-        CloseHandle(h);
-        if ok != 0 && sz > 0 {
-            Some(String::from_utf16_lossy(&buf[..sz as usize]))
+        let mut stack_buf = [0u16; 512];
+        let mut sz = stack_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, stack_buf.as_mut_ptr(), &mut sz);
+        let out = if ok != 0 && sz > 0 && sz < stack_buf.len() as u32 {
+            Some(String::from_utf16_lossy(&stack_buf[..sz as usize]))
         } else {
-            None
-        }
+            let mut heap_buf = vec![0u16; 2048];
+            let mut sz2 = heap_buf.len() as u32;
+            let ok2 = QueryFullProcessImageNameW(h, 0, heap_buf.as_mut_ptr(), &mut sz2);
+            if ok2 != 0 && sz2 > 0 {
+                Some(String::from_utf16_lossy(&heap_buf[..sz2 as usize]))
+            } else {
+                None
+            }
+        };
+        CloseHandle(h);
+        out
+    };
+    if let Some(ref p) = resolved {
+        PID_EXE_CACHE.with(|c| {
+            let mut m = c.borrow_mut();
+            if m.len() >= 128 {
+                m.clear();
+            }
+            m.insert(pid, p.clone());
+        });
     }
+    resolved
 }
 
 fn friendly_app_name(is_sys: bool, exe_path: &str, pid: u32, cfg: &AppConfig) -> String {
@@ -1017,14 +1122,434 @@ fn with_session_controls<F>(dev_id_opt: Option<&str>, mut cb: F) -> Result<(), i
 where
     F: FnMut(&str, bool, i32, u32, &str, &ComPtr),
 {
-    let en = create_enumerator()?;
-    let dev = unsafe {
-        match dev_id_opt {
-            Some(id) if !id.is_empty() => get_endpoint_by_id(&en, id)?,
-            _ => get_default_endpoint(&en)?,
+    with_enumerator(|en| {
+        let dev = unsafe {
+            match dev_id_opt {
+                Some(id) if !id.is_empty() => get_endpoint_by_id(en, id)?,
+                _ => get_default_endpoint(en)?,
+            }
+        };
+        enumerate_session_handles(&dev, &mut cb)
+    })
+}
+
+// =====================================================================
+// Event-driven WASAPI COM notification clients (zero idle polling)
+// =====================================================================
+
+#[repr(C)]
+struct AudioVolumeNotificationData {
+    guid_event_context: Guid,
+    b_muted: i32,
+    f_master_volume: f32,
+    n_channels: u32,
+    af_channel_volumes: [f32; 1],
+}
+
+fn post_coalesced(hwnd: isize, msg: u32, mask: &AtomicU32, stopped: &AtomicBool, bits: u32) {
+    if stopped.load(Ordering::Acquire) {
+        return;
+    }
+    let prev = mask.fetch_or(bits, Ordering::AcqRel);
+    if prev == 0 {
+        unsafe {
+            PostMessageW(hwnd as *mut c_void, msg, 0, 0);
         }
-    };
-    enumerate_session_handles(&dev, &mut cb)
+    }
+}
+
+#[repr(C)]
+struct MMNotificationClientVtbl {
+    query_interface: unsafe extern "system" fn(*mut MMNotificationClientCom, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut MMNotificationClientCom) -> u32,
+    release: unsafe extern "system" fn(*mut MMNotificationClientCom) -> u32,
+    on_device_state_changed: unsafe extern "system" fn(*mut MMNotificationClientCom, *const u16, u32) -> i32,
+    on_device_added: unsafe extern "system" fn(*mut MMNotificationClientCom, *const u16) -> i32,
+    on_device_removed: unsafe extern "system" fn(*mut MMNotificationClientCom, *const u16) -> i32,
+    on_default_device_changed: unsafe extern "system" fn(*mut MMNotificationClientCom, i32, i32, *const u16) -> i32,
+    on_property_value_changed: unsafe extern "system" fn(*mut MMNotificationClientCom, *const u16, *const PropertyKey) -> i32,
+}
+
+#[repr(C)]
+struct MMNotificationClientCom {
+    vtbl: *const MMNotificationClientVtbl,
+    refs: AtomicU32,
+    hwnd: isize,
+    msg_event: u32,
+    pending_mask: Arc<AtomicU32>,
+    stopped: Arc<AtomicBool>,
+}
+
+static MM_NOTIFY_VTBL: MMNotificationClientVtbl = MMNotificationClientVtbl {
+    query_interface: mm_qi,
+    add_ref: mm_add_ref,
+    release: mm_release,
+    on_device_state_changed: mm_on_state_changed,
+    on_device_added: mm_on_added_or_removed,
+    on_device_removed: mm_on_added_or_removed,
+    on_default_device_changed: mm_on_default_changed,
+    on_property_value_changed: mm_on_prop_changed,
+};
+
+unsafe extern "system" fn mm_qi(this: *mut MMNotificationClientCom, iid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if ppv.is_null() || iid.is_null() {
+        return E_NOINTERFACE;
+    }
+    if *iid == IID_I_UNKNOWN || *iid == IID_IMM_NOTIFICATION_CLIENT {
+        *ppv = this as *mut c_void;
+        (*this).refs.fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        *ppv = ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn mm_add_ref(this: *mut MMNotificationClientCom) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn mm_release(this: *mut MMNotificationClientCom) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        drop(Box::from_raw(this));
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn mm_on_state_changed(this: *mut MMNotificationClientCom, _id: *const u16, _state: u32) -> i32 {
+    let o = &*this;
+    post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEVICES);
+    0
+}
+
+unsafe extern "system" fn mm_on_added_or_removed(this: *mut MMNotificationClientCom, _id: *const u16) -> i32 {
+    let o = &*this;
+    post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEVICES);
+    0
+}
+
+unsafe extern "system" fn mm_on_default_changed(this: *mut MMNotificationClientCom, flow: i32, role: i32, _id: *const u16) -> i32 {
+    if flow == E_RENDER && role == 0 {
+        let o = &*this;
+        post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEFAULT | AUDIO_EV_DEVICES);
+    }
+    0
+}
+
+unsafe extern "system" fn mm_on_prop_changed(this: *mut MMNotificationClientCom, _id: *const u16, key: *const PropertyKey) -> i32 {
+    if !key.is_null() {
+        let k = *key;
+        if k == PKEY_DEVICE_FRIENDLY_NAME
+            || k == PKEY_DEVICE_CLASS_ICON_PATH
+            || k == PKEY_AUDIO_ENDPOINT_FORM_FACTOR
+        {
+            let o = &*this;
+            post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEVICES);
+        }
+    }
+    0
+}
+
+#[repr(C)]
+struct EndpointVolCallbackVtbl {
+    query_interface: unsafe extern "system" fn(*mut EndpointVolCallbackCom, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut EndpointVolCallbackCom) -> u32,
+    release: unsafe extern "system" fn(*mut EndpointVolCallbackCom) -> u32,
+    on_notify: unsafe extern "system" fn(*mut EndpointVolCallbackCom, *const AudioVolumeNotificationData) -> i32,
+}
+
+#[repr(C)]
+struct EndpointVolCallbackCom {
+    vtbl: *const EndpointVolCallbackVtbl,
+    refs: AtomicU32,
+    hwnd: isize,
+    msg_vol: u32,
+    stopped: Arc<AtomicBool>,
+}
+
+static EP_VOL_CB_VTBL: EndpointVolCallbackVtbl = EndpointVolCallbackVtbl {
+    query_interface: ep_qi,
+    add_ref: ep_add_ref,
+    release: ep_release,
+    on_notify: ep_on_notify,
+};
+
+unsafe extern "system" fn ep_qi(this: *mut EndpointVolCallbackCom, iid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if ppv.is_null() || iid.is_null() {
+        return E_NOINTERFACE;
+    }
+    if *iid == IID_I_UNKNOWN || *iid == IID_I_AUDIO_ENDPOINT_VOLUME_CALLBACK {
+        *ppv = this as *mut c_void;
+        (*this).refs.fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        *ppv = ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn ep_add_ref(this: *mut EndpointVolCallbackCom) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ep_release(this: *mut EndpointVolCallbackCom) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        drop(Box::from_raw(this));
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn ep_on_notify(this: *mut EndpointVolCallbackCom, data: *const AudioVolumeNotificationData) -> i32 {
+    if data.is_null() {
+        return 0;
+    }
+    let o = &*this;
+    if o.stopped.load(Ordering::Acquire) {
+        return 0;
+    }
+    let d = &*data;
+    let vol = (d.f_master_volume.clamp(0.0, 1.0) * 100.0).round() as usize;
+    let muted = (d.b_muted != 0) as usize;
+    let is_self = (d.guid_event_context == OUR_EVENT_CONTEXT) as isize;
+    PostMessageW(o.hwnd as *mut c_void, o.msg_vol, (vol << 1) | muted, is_self);
+    0
+}
+
+#[repr(C)]
+struct SessionNotifyVtbl {
+    query_interface: unsafe extern "system" fn(*mut SessionNotifyCom, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut SessionNotifyCom) -> u32,
+    release: unsafe extern "system" fn(*mut SessionNotifyCom) -> u32,
+    on_session_created: unsafe extern "system" fn(*mut SessionNotifyCom, *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct SessionNotifyCom {
+    vtbl: *const SessionNotifyVtbl,
+    refs: AtomicU32,
+    hwnd: isize,
+    msg_event: u32,
+    pending_mask: Arc<AtomicU32>,
+    stopped: Arc<AtomicBool>,
+}
+
+static SESS_NOTIFY_VTBL: SessionNotifyVtbl = SessionNotifyVtbl {
+    query_interface: sn_qi,
+    add_ref: sn_add_ref,
+    release: sn_release,
+    on_session_created: sn_on_created,
+};
+
+unsafe extern "system" fn sn_qi(this: *mut SessionNotifyCom, iid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if ppv.is_null() || iid.is_null() {
+        return E_NOINTERFACE;
+    }
+    if *iid == IID_I_UNKNOWN || *iid == IID_I_AUDIO_SESSION_NOTIFICATION {
+        *ppv = this as *mut c_void;
+        (*this).refs.fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        *ppv = ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn sn_add_ref(this: *mut SessionNotifyCom) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn sn_release(this: *mut SessionNotifyCom) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        drop(Box::from_raw(this));
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn sn_on_created(this: *mut SessionNotifyCom, _new_session: *mut c_void) -> i32 {
+    let o = &*this;
+    post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_SESSIONS);
+    0
+}
+
+pub struct AudioWatcher {
+    stopped: Arc<AtomicBool>,
+    enumerator: Option<ComPtr>,
+    mm_client: *mut MMNotificationClientCom,
+    ep_vol: Option<ComPtr>,
+    ep_cb: *mut EndpointVolCallbackCom,
+    session_mgr: Option<ComPtr>,
+    sess_cb: *mut SessionNotifyCom,
+}
+
+impl AudioWatcher {
+    pub fn new(
+        tray_hwnd: *mut c_void,
+        msg_event: u32,
+        msg_vol: u32,
+        pending_mask: Arc<AtomicU32>,
+    ) -> Result<Self, i32> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let en = create_enumerator()?;
+        let mm_client = Box::into_raw(Box::new(MMNotificationClientCom {
+            vtbl: &MM_NOTIFY_VTBL,
+            refs: AtomicU32::new(1),
+            hwnd: tray_hwnd as isize,
+            msg_event,
+            pending_mask: Arc::clone(&pending_mask),
+            stopped: Arc::clone(&stopped),
+        }));
+        let ep_cb = Box::into_raw(Box::new(EndpointVolCallbackCom {
+            vtbl: &EP_VOL_CB_VTBL,
+            refs: AtomicU32::new(1),
+            hwnd: tray_hwnd as isize,
+            msg_vol,
+            stopped: Arc::clone(&stopped),
+        }));
+        let sess_cb = Box::into_raw(Box::new(SessionNotifyCom {
+            vtbl: &SESS_NOTIFY_VTBL,
+            refs: AtomicU32::new(1),
+            hwnd: tray_hwnd as isize,
+            msg_event,
+            pending_mask,
+            stopped: Arc::clone(&stopped),
+        }));
+
+        unsafe {
+            type FnReg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+            let reg: FnReg = std::mem::transmute(en.vtbl(6));
+            let hr = reg(en.0, mm_client as *mut c_void);
+            if hr < 0 {
+                mm_release(mm_client);
+                ep_release(ep_cb);
+                sn_release(sess_cb);
+                return Err(hr);
+            }
+        }
+        let mut w = Self {
+            stopped,
+            enumerator: Some(en),
+            mm_client,
+            ep_vol: None,
+            ep_cb,
+            session_mgr: None,
+            sess_cb,
+        };
+        w.rebind_endpoint();
+        Ok(w)
+    }
+
+    pub fn rebind_endpoint(&mut self) {
+        unsafe {
+            if let Some(old_ep) = self.ep_vol.take() {
+                type FnUnreg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+                let unreg: FnUnreg = std::mem::transmute(old_ep.vtbl(4));
+                let _ = unreg(old_ep.0, self.ep_cb as *mut c_void);
+            }
+            if let Some(ref en) = self.enumerator {
+                if let Ok(dev) = get_default_endpoint(en) {
+                    if let Ok(ep) = activate_endpoint_volume(&dev) {
+                        type FnReg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+                        let reg: FnReg = std::mem::transmute(ep.vtbl(3));
+                        if reg(ep.0, self.ep_cb as *mut c_void) >= 0 {
+                            self.ep_vol = Some(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn rebind_sessions(&mut self, dev_id_opt: Option<&str>) {
+        self.unbind_sessions();
+        unsafe {
+            let Some(ref en) = self.enumerator else {
+                return;
+            };
+            let dev_res = match dev_id_opt {
+                Some(id) if !id.is_empty() => get_endpoint_by_id(en, id),
+                _ => get_default_endpoint(en),
+            };
+            let Ok(dev) = dev_res else { return };
+            type FnActivate = unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            let act: FnActivate = std::mem::transmute(dev.vtbl(3));
+            let mut mgr_raw: *mut c_void = ptr::null_mut();
+            if act(dev.0, &IID_I_AUDIO_SESSION_MANAGER2, CLSCTX_ALL, ptr::null_mut(), &mut mgr_raw) < 0 {
+                return;
+            }
+            let Some(mgr) = ComPtr::from_raw(mgr_raw) else { return };
+            type FnRegSess = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+            let reg: FnRegSess = std::mem::transmute(mgr.vtbl(6));
+            if reg(mgr.0, self.sess_cb as *mut c_void) >= 0 {
+                // WASAPI requires calling GetSessionEnumerator once so OnSessionCreated notifications fire.
+                type FnGetEnum = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+                let ge: FnGetEnum = std::mem::transmute(mgr.vtbl(5));
+                let mut enum_raw: *mut c_void = ptr::null_mut();
+                if ge(mgr.0, &mut enum_raw) >= 0 {
+                    let _ = ComPtr::from_raw(enum_raw);
+                }
+                self.session_mgr = Some(mgr);
+            }
+        }
+    }
+
+    pub fn unbind_sessions(&mut self) {
+        if let Some(old_mgr) = self.session_mgr.take() {
+            unsafe {
+                type FnUnreg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+                let unreg: FnUnreg = std::mem::transmute(old_mgr.vtbl(7));
+                let _ = unreg(old_mgr.0, self.sess_cb as *mut c_void);
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.unbind_sessions();
+        unsafe {
+            if let Some(old_ep) = self.ep_vol.take() {
+                type FnUnreg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+                let unreg: FnUnreg = std::mem::transmute(old_ep.vtbl(4));
+                let _ = unreg(old_ep.0, self.ep_cb as *mut c_void);
+            }
+            if let Some(en) = self.enumerator.take() {
+                type FnUnreg = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+                let unreg: FnUnreg = std::mem::transmute(en.vtbl(7));
+                let _ = unreg(en.0, self.mm_client as *mut c_void);
+            }
+        }
+    }
+}
+
+impl Drop for AudioWatcher {
+    fn drop(&mut self) {
+        self.stop();
+        unsafe {
+            if !self.mm_client.is_null() {
+                mm_release(self.mm_client);
+                self.mm_client = ptr::null_mut();
+            }
+            if !self.ep_cb.is_null() {
+                ep_release(self.ep_cb);
+                self.ep_cb = ptr::null_mut();
+            }
+            if !self.sess_cb.is_null() {
+                sn_release(self.sess_cb);
+                self.sess_cb = ptr::null_mut();
+            }
+        }
+    }
 }
 
 pub fn list_sessions(dev_id_opt: Option<&str>, cfg: &AppConfig) -> Result<Vec<AudioSession>, i32> {
@@ -1398,5 +1923,51 @@ mod tests {
         assert_eq!(plan_sync_volume_targets(&sessions, "missing.exe", true), None);
         assert_eq!(plan_sync_volume_targets(&sessions, "alpha.exe", false), Some(vec![0]));
         assert_eq!(plan_sync_volume_targets(&sessions, "alpha.exe", true), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn session_sort_is_stable_when_active_toggles() {
+        let mk = |ag_active: bool, ff_active: bool| -> Vec<AudioSession> {
+            let mut v = vec![
+                AudioSession {
+                    key: "__system_sounds__".to_string(),
+                    display_name: "Системные звуки".to_string(),
+                    exe_path: String::new(),
+                    is_system_sounds: true,
+                    is_music: false,
+                    active: true,
+                    volume: 30,
+                    muted: false,
+                },
+                AudioSession {
+                    key: "firefox.exe".to_string(),
+                    display_name: "Firefox".to_string(),
+                    exe_path: String::new(),
+                    is_system_sounds: false,
+                    is_music: false,
+                    active: ff_active,
+                    volume: 100,
+                    muted: false,
+                },
+                AudioSession {
+                    key: "antigravity.exe".to_string(),
+                    display_name: "Antigravity".to_string(),
+                    exe_path: String::new(),
+                    is_system_sounds: false,
+                    is_music: false,
+                    active: ag_active,
+                    volume: 100,
+                    muted: false,
+                },
+            ];
+            sort_sessions_for_display(&mut v);
+            v
+        };
+        let s1: Vec<String> = mk(false, true).into_iter().map(|s| s.display_name).collect();
+        let s2: Vec<String> = mk(true, false).into_iter().map(|s| s.display_name).collect();
+        let s3: Vec<String> = mk(true, true).into_iter().map(|s| s.display_name).collect();
+        assert_eq!(s1, vec!["Antigravity", "Firefox", "Системные звуки"]);
+        assert_eq!(s2, s1);
+        assert_eq!(s3, s1);
     }
 }

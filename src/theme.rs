@@ -186,6 +186,12 @@ impl Palette {
     pub fn for_mode(dark: bool) -> Self {
         let (ar, ag, ab) = read_system_accent_rgb(dark);
         let accent = Rgb::new(ar, ag, ab);
+        let accent_lum = 0.299 * (ar as f32) + 0.587 * (ag as f32) + 0.114 * (ab as f32);
+        let text_on_accent = if accent_lum > 150.0 {
+            Rgb::new(16, 20, 26)
+        } else {
+            Rgb::new(255, 255, 255)
+        };
         if dark {
             let accent_hover = Rgb::new(
                 ar.saturating_add(24),
@@ -210,7 +216,7 @@ impl Palette {
                 danger_hover: Rgb::new(98, 42, 46),
                 text: Rgb::new(242, 244, 248),
                 text_dim: Rgb::new(166, 171, 184),
-                text_on_accent: Rgb::new(16, 20, 26),
+                text_on_accent,
                 thumb_ring: Rgb::new(58, 60, 68),
                 header_btn_bg: Rgb::new(49, 50, 58),
                 header_btn_hover: Rgb::new(66, 68, 78),
@@ -241,12 +247,34 @@ impl Palette {
                 danger_hover: Rgb::new(249, 210, 206),
                 text: Rgb::new(24, 26, 32),
                 text_dim: Rgb::new(98, 103, 116),
-                text_on_accent: Rgb::new(255, 255, 255),
+                text_on_accent,
                 thumb_ring: Rgb::new(255, 255, 255),
                 header_btn_bg: Rgb::new(234, 236, 242),
                 header_btn_hover: Rgb::new(222, 226, 234),
                 header_btn_pressed: Rgb::new(206, 212, 224),
                 scrollbar: Rgb::new(168, 174, 186),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_text_contrast_is_readable() {
+        let p_light = Palette::for_mode(false);
+        let p_dark = Palette::for_mode(true);
+        for p in [p_light, p_dark] {
+            let a_lum = 0.299 * (p.accent.r as f32) + 0.587 * (p.accent.g as f32) + 0.114 * (p.accent.b as f32);
+            let t_lum = 0.299 * (p.text_on_accent.r as f32)
+                + 0.587 * (p.text_on_accent.g as f32)
+                + 0.114 * (p.text_on_accent.b as f32);
+            if a_lum > 150.0 {
+                assert!(t_lum < 40.0, "expected dark text on bright accent a_lum={a_lum} t_lum={t_lum}");
+            } else {
+                assert!(t_lum > 240.0, "expected white text on dark accent a_lum={a_lum} t_lum={t_lum}");
             }
         }
     }

@@ -38,6 +38,76 @@ impl AgcParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgcPreset {
+    Soft = 0,
+    Normal = 1,
+    Loud = 2,
+}
+
+impl AgcPreset {
+    pub fn values(self) -> (i32, u32, u32) {
+        match self {
+            AgcPreset::Soft => (-18, 8, 20),
+            AgcPreset::Normal => (-14, 12, 18),
+            AgcPreset::Loud => (-10, 16, 14),
+        }
+    }
+
+    pub fn from_index(i: usize) -> Option<Self> {
+        match i {
+            0 => Some(AgcPreset::Soft),
+            1 => Some(AgcPreset::Normal),
+            2 => Some(AgcPreset::Loud),
+            _ => None,
+        }
+    }
+
+    pub fn detect(cfg: &AppConfig) -> Option<Self> {
+        let cur = (cfg.agc_target_db, cfg.agc_max_boost_db, cfg.agc_max_cut_db);
+        for p in [AgcPreset::Soft, AgcPreset::Normal, AgcPreset::Loud] {
+            if p.values() == cur {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn apply_to(self, cfg: &mut AppConfig) {
+        let (target, boost, cut) = self.values();
+        cfg.agc_target_db = target;
+        cfg.agc_max_boost_db = boost;
+        cfg.agc_max_cut_db = cut;
+    }
+}
+
+pub fn format_agc_status(muted: bool, peak_db: f32, gate_db: f32, gain_db: f32, is_en: bool) -> String {
+    if muted {
+        return if is_en { "Muted" } else { "Звук выключен" }.to_string();
+    }
+    if peak_db < gate_db && gain_db.abs() < 0.5 {
+        return if is_en { "Waiting for audio..." } else { "Ждет звук..." }.to_string();
+    }
+    let g = gain_db.round() as i32;
+    if gain_db <= -0.5 {
+        if is_en {
+            format!("Quieter ({g} dB)")
+        } else {
+            format!("Тише ({g} дБ)")
+        }
+    } else if gain_db >= 0.5 {
+        if is_en {
+            format!("Louder (+{g} dB)")
+        } else {
+            format!("Громче (+{g} дБ)")
+        }
+    } else if is_en {
+        "Balanced (0 dB)".to_string()
+    } else {
+        "Ровно (0 дБ)".to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgcState {
     pub active: bool,
@@ -47,6 +117,7 @@ pub struct AgcState {
     pub last_applied_scalar: f32,
     pub env_db: f32,
     pub gain_db: f32,
+    pub last_peak_db: f32,
     pub silence_ms: f32,
 }
 
@@ -60,6 +131,7 @@ impl Default for AgcState {
             last_applied_scalar: 0.0,
             env_db: -14.0,
             gain_db: 0.0,
+            last_peak_db: -60.0,
             silence_ms: 0.0,
         }
     }
@@ -81,18 +153,23 @@ impl AgcState {
         self.last_applied_scalar = self.base_scalar;
         self.env_db = target_db;
         self.gain_db = 0.0;
+        self.last_peak_db = -60.0;
         self.silence_ms = 0.0;
     }
 
     pub fn stop(&mut self) {
         self.active = false;
         self.gain_db = 0.0;
+        self.last_peak_db = -60.0;
         self.silence_ms = 0.0;
     }
 
     pub fn step(&mut self, peak_0_1: f32, dt_ms: f32, params: &AgcParams) -> f32 {
         let clamped_peak = peak_0_1.clamp(1e-6, 1.0);
-        let peak_db = 20.0 * clamped_peak.log10();
+        let peak_db = (20.0 * clamped_peak.log10()).clamp(-60.0, 0.0);
+        let meter_tau = if peak_db > self.last_peak_db { 50.0 } else { 280.0 };
+        let meter_k = one_pole_coeff(dt_ms, meter_tau);
+        self.last_peak_db = (self.last_peak_db + (peak_db - self.last_peak_db) * meter_k).clamp(-60.0, 0.0);
         if peak_db < params.gate_db {
             self.silence_ms += dt_ms.max(0.0);
             if self.silence_ms > params.idle_hold_ms {
@@ -196,5 +273,24 @@ mod tests {
         assert!(AgcState::detect_external_override(0.25, 0.20));
         assert_eq!(AgcState::compute_target_db(-20.0, -50.0, -65.0, 0.0), -65.0);
         assert_eq!(AgcState::compute_target_db(-10.0, 20.0, -65.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn preset_roundtrip_and_human_status() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(AgcPreset::detect(&cfg), Some(AgcPreset::Normal));
+        AgcPreset::Soft.apply_to(&mut cfg);
+        assert_eq!((cfg.agc_target_db, cfg.agc_max_boost_db, cfg.agc_max_cut_db), (-18, 8, 20));
+        assert_eq!(AgcPreset::detect(&cfg), Some(AgcPreset::Soft));
+        assert_eq!(AgcPreset::from_index(2), Some(AgcPreset::Loud));
+        assert_eq!(AgcPreset::from_index(9), None);
+        AgcPreset::Loud.apply_to(&mut cfg);
+        assert_eq!(AgcPreset::detect(&cfg), Some(AgcPreset::Loud));
+
+        assert_eq!(format_agc_status(true, -10.0, -48.0, 0.0, false), "Звук выключен");
+        assert_eq!(format_agc_status(false, -55.0, -48.0, 0.0, false), "Ждет звук...");
+        assert_eq!(format_agc_status(false, -8.0, -48.0, -6.2, false), "Тише (-6 дБ)");
+        assert_eq!(format_agc_status(false, -25.0, -48.0, 4.7, false), "Громче (+5 дБ)");
+        assert_eq!(format_agc_status(false, -14.0, -48.0, 0.1, true), "Balanced (0 dB)");
     }
 }
