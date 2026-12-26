@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod agc;
 mod audio;
 mod config;
 mod gdiplus;
+mod icons;
 mod settings_ui;
 mod theme;
 mod ui;

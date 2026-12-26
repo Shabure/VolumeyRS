@@ -34,6 +34,7 @@ const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 const E_RENDER: i32 = 0;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 const STGM_READ: u32 = 0;
+const VT_UI4: u16 = 19;
 const VT_LPWSTR: u16 = 31;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const E_NOTFOUND: i32 = 0x8007_0490u32 as i32;
@@ -92,6 +93,12 @@ const IID_I_POLICY_CONFIG: Guid = Guid {
     data3: 0x41CF,
     data4: [0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8],
 };
+const IID_I_AUDIO_METER_INFORMATION: Guid = Guid {
+    data1: 0xC02216F6,
+    data2: 0x8C67,
+    data3: 0x4B5B,
+    data4: [0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64],
+};
 const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
     fmtid: Guid {
         data1: 0xA45C254E,
@@ -100,6 +107,24 @@ const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
         data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
     },
     pid: 14,
+};
+const PKEY_DEVICE_CLASS_ICON_PATH: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0x259ABFFC,
+        data2: 0x50A7,
+        data3: 0x47CE,
+        data4: [0xAF, 0x08, 0x68, 0xC9, 0xA7, 0xD7, 0x33, 0x66],
+    },
+    pid: 12,
+};
+const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0x1DA5D803,
+        data2: 0xD492,
+        data3: 0x4EDD,
+        data4: [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E],
+    },
+    pid: 0,
 };
 
 #[link(name = "ole32")]
@@ -209,11 +234,31 @@ pub fn match_device_name(device_name: &str, needle: &str) -> bool {
     !needle.is_empty() && unicode_key(device_name).contains(&unicode_key(needle))
 }
 
+pub fn classify_device_glyph_ex(name: &str, form_factor: u32, icon_path: &str) -> u16 {
+    if matches!(form_factor, 3 | 5) {
+        return 0xE7F6; // Headphones / Headset
+    }
+    if form_factor == 9 {
+        return 0xE7F4; // DisplayMonitor / HDMI
+    }
+    let ip_low = icon_path.to_ascii_lowercase();
+    if ip_low.contains("-3011") || ip_low.contains("-3015") {
+        return 0xE7F6;
+    }
+    if ip_low.contains("-3017") {
+        return 0xE7F4;
+    }
+    if ip_low.contains("-3050") {
+        return 0xE702;
+    }
+    classify_device_glyph(name)
+}
+
 pub fn classify_device_glyph(name: &str) -> u16 {
     let low = unicode_key(name);
     if low.contains("headphone") || low.contains("headset") || low.contains("наушник") || low.contains("гарнитур") || low.contains("airpods") {
         0xE7F6 // Headphone
-    } else if low.contains("bluetooth") || low.contains("stereo") || low.contains("станци") || low.contains("алис") || low.contains("jbl") {
+    } else if low.contains("bluetooth") || low.contains("stereo") || low.contains("станци") || low.contains("bt-speaker") || low.contains("jbl") {
         0xE702 // Bluetooth
     } else if low.contains("hdmi") || low.contains("display") || low.contains("nvidia") || low.contains("monitor") || low.contains("телевизор") {
         0xE7F4 // TVMonitor
@@ -275,18 +320,19 @@ unsafe fn device_id(dev: &ComPtr) -> Result<String, i32> {
     Ok(s)
 }
 
-unsafe fn device_friendly_name(dev: &ComPtr) -> String {
+unsafe fn device_properties(dev: &ComPtr) -> (String, String, u32) {
     type FnOpenStore = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
     type FnGetVal = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32;
     let open_fn: FnOpenStore = std::mem::transmute(dev.vtbl(4));
     let mut store_raw: *mut c_void = ptr::null_mut();
     if open_fn(dev.0, STGM_READ, &mut store_raw) < 0 {
-        return "Audio Device".to_string();
+        return ("Audio Device".to_string(), String::new(), 10);
     }
     let Some(store) = ComPtr::from_raw(store_raw) else {
-        return "Audio Device".to_string();
+        return ("Audio Device".to_string(), String::new(), 10);
     };
-    let mut pv = PropVariant {
+    let get_fn: FnGetVal = std::mem::transmute(store.vtbl(5));
+    let zero_pv = || PropVariant {
         vt: 0,
         r1: 0,
         r2: 0,
@@ -294,14 +340,147 @@ unsafe fn device_friendly_name(dev: &ComPtr) -> String {
         val: 0,
         val2: 0,
     };
-    let get_fn: FnGetVal = std::mem::transmute(store.vtbl(5));
-    let mut out = "Audio Device".to_string();
-    if get_fn(store.0, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv) >= 0 && pv.vt == VT_LPWSTR && pv.val != 0
+
+    let mut pv_name = zero_pv();
+    let mut name = "Audio Device".to_string();
+    if get_fn(store.0, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv_name) >= 0
+        && pv_name.vt == VT_LPWSTR
+        && pv_name.val != 0
     {
-        out = wide_ptr_to_string(pv.val as *const u16);
+        name = wide_ptr_to_string(pv_name.val as *const u16);
     }
-    let _ = PropVariantClear(&mut pv);
-    out
+    let _ = PropVariantClear(&mut pv_name);
+
+    let mut pv_icon = zero_pv();
+    let mut icon_path = String::new();
+    if get_fn(store.0, &PKEY_DEVICE_CLASS_ICON_PATH, &mut pv_icon) >= 0
+        && pv_icon.vt == VT_LPWSTR
+        && pv_icon.val != 0
+    {
+        icon_path = wide_ptr_to_string(pv_icon.val as *const u16);
+    }
+    let _ = PropVariantClear(&mut pv_icon);
+
+    let mut pv_ff = zero_pv();
+    let mut form_factor = 10u32;
+    if get_fn(store.0, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv_ff) >= 0 && pv_ff.vt == VT_UI4 {
+        form_factor = (pv_ff.val & 0xFFFF_FFFF) as u32;
+    }
+    let _ = PropVariantClear(&mut pv_ff);
+
+    (name, icon_path, form_factor)
+}
+
+unsafe fn activate_audio_meter(dev: &ComPtr) -> Result<ComPtr, i32> {
+    type FnActivate = unsafe extern "system" fn(
+        *mut c_void,
+        *const Guid,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+    let func: FnActivate = std::mem::transmute(dev.vtbl(3));
+    let mut raw: *mut c_void = ptr::null_mut();
+    let hr = func(
+        dev.0,
+        &IID_I_AUDIO_METER_INFORMATION,
+        CLSCTX_ALL,
+        ptr::null_mut(),
+        &mut raw,
+    );
+    if hr < 0 {
+        return Err(hr);
+    }
+    ComPtr::from_raw(raw).ok_or(-1)
+}
+
+pub struct AgcHandle {
+    pub device_id: String,
+    ep: ComPtr,
+    meter: ComPtr,
+    pub min_db: f32,
+    pub max_db: f32,
+}
+
+impl AgcHandle {
+    pub fn open_default() -> Result<Self, i32> {
+        let en = create_enumerator()?;
+        let dev = unsafe { get_default_endpoint(&en)? };
+        let id = unsafe { device_id(&dev)? };
+        let ep = unsafe { activate_endpoint_volume(&dev)? };
+        let meter = unsafe { activate_audio_meter(&dev)? };
+        let mut min_db = -65.25f32;
+        let mut max_db = 0.0f32;
+        let mut inc_db = 0.0f32;
+        unsafe {
+            type FnRange = unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> i32;
+            let get_range: FnRange = std::mem::transmute(ep.vtbl(16));
+            let _ = get_range(ep.0, &mut min_db, &mut max_db, &mut inc_db);
+        }
+        if !min_db.is_finite() || !max_db.is_finite() || max_db <= min_db {
+            min_db = -65.25;
+            max_db = 0.0;
+        }
+        Ok(Self {
+            device_id: id,
+            ep,
+            meter,
+            min_db,
+            max_db,
+        })
+    }
+
+    pub fn get_peak(&self) -> Result<f32, i32> {
+        type FnPeak = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+        let mut peak = 0.0f32;
+        let hr = unsafe {
+            let func: FnPeak = std::mem::transmute(self.meter.vtbl(3));
+            func(self.meter.0, &mut peak)
+        };
+        if hr < 0 { Err(hr) } else { Ok(peak.clamp(0.0, 1.0)) }
+    }
+
+    pub fn get_vol_db_scalar_mute(&self) -> Result<(f32, f32, bool), i32> {
+        type FnGetF = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+        type FnGetM = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+        let mut db = 0.0f32;
+        let mut scalar = 0.0f32;
+        let mut mute = 0i32;
+        unsafe {
+            let gdb: FnGetF = std::mem::transmute(self.ep.vtbl(8));
+            let gsc: FnGetF = std::mem::transmute(self.ep.vtbl(9));
+            let gm: FnGetM = std::mem::transmute(self.ep.vtbl(15));
+            let h1 = gdb(self.ep.0, &mut db);
+            if h1 < 0 {
+                return Err(h1);
+            }
+            let h2 = gsc(self.ep.0, &mut scalar);
+            if h2 < 0 {
+                return Err(h2);
+            }
+            let _ = gm(self.ep.0, &mut mute);
+        }
+        Ok((db, scalar.clamp(0.0, 1.0), mute != 0))
+    }
+
+    pub fn set_vol_db(&self, db: f32) -> Result<(), i32> {
+        type FnSetDb = unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32;
+        let target = db.clamp(self.min_db, self.max_db);
+        let hr = unsafe {
+            let func: FnSetDb = std::mem::transmute(self.ep.vtbl(6));
+            func(self.ep.0, target, ptr::null())
+        };
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
+
+    pub fn set_vol_scalar(&self, scalar: f32) -> Result<(), i32> {
+        type FnSetScalar = unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32;
+        let hr = unsafe {
+            let func: FnSetScalar = std::mem::transmute(self.ep.vtbl(7));
+            func(self.ep.0, scalar.clamp(0.0, 1.0), ptr::null())
+        };
+        if hr < 0 { Err(hr) } else { Ok(()) }
+    }
 }
 
 unsafe fn activate_endpoint_volume(dev: &ComPtr) -> Result<ComPtr, i32> {
@@ -436,6 +615,8 @@ pub struct AudioDevice {
     pub volume: u32,
     pub muted: bool,
     pub glyph: u16,
+    pub icon_path: String,
+    pub form_factor: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -573,8 +754,8 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
                 continue;
             };
             let Ok(id) = device_id(&dev) else { continue };
-            let name = device_friendly_name(&dev);
-            let glyph = classify_device_glyph(&name);
+            let (name, icon_path, form_factor) = device_properties(&dev);
+            let glyph = classify_device_glyph_ex(&name, form_factor, &icon_path);
             let (vol, muted) = activate_endpoint_volume(&dev)
                 .map(|ep| endpoint_get_vol_mute(&ep))
                 .unwrap_or((0, false));
@@ -585,6 +766,8 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
                 volume: vol,
                 muted,
                 glyph,
+                icon_path,
+                form_factor,
             });
         }
     }
@@ -1140,9 +1323,21 @@ mod tests {
     #[test]
     fn device_glyph_classification() {
         assert_eq!(classify_device_glyph("Наушники HyperX"), 0xE7F6);
-        assert_eq!(classify_device_glyph("Bluetooth Speaker Stereo"), 0xE702);
+        assert_eq!(classify_device_glyph("Колонка BT Stereo"), 0xE702);
         assert_eq!(classify_device_glyph("NVIDIA HDMI Display"), 0xE7F4);
         assert_eq!(classify_device_glyph("Динамики HD Audio"), 0xE7F5);
+        assert_eq!(
+            classify_device_glyph_ex("Динамики (Gaming Headset)", 5, r"%windir%\system32\mmres.dll,-3015"),
+            0xE7F6
+        );
+        assert_eq!(
+            classify_device_glyph_ex("Динамики (USB Audio)", 1, r"%windir%\system32\mmres.dll,-3011"),
+            0xE7F6
+        );
+        assert_eq!(
+            classify_device_glyph_ex("AG275QXN", 9, r"%windir%\system32\mmres.dll,-3017"),
+            0xE7F4
+        );
     }
 
     #[test]

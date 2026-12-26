@@ -4,7 +4,9 @@ use crate::config::{
     ThemeMode, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 use crate::gdiplus::GpCanvas;
+use crate::icons;
 use crate::theme::{apply_dwm_frame, effective_is_dark, Palette};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -53,6 +55,9 @@ const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
 const IDC_HAND: usize = 32649;
 const MF_STRING: u32 = 0x0000;
+const MF_CHECKED: u32 = 0x0008;
+const MF_SEPARATOR: u32 = 0x0800;
+const DI_NORMAL: u32 = 0x0003;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_LEFTALIGN: u32 = 0x0000;
 const TPM_TOPALIGN: u32 = 0x0000;
@@ -151,6 +156,18 @@ extern "system" {
         cy: i32,
         fu_load: u32,
     ) -> *mut c_void;
+    fn DrawIconEx(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        icon: *mut c_void,
+        cx: i32,
+        cy: i32,
+        step: u32,
+        brush: *mut c_void,
+        flags: u32,
+    ) -> i32;
+    fn DestroyIcon(icon: *mut c_void) -> i32;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, count: i32, rect: *mut Rect, fmt: u32) -> i32;
     fn LoadCursorW(inst: *mut c_void, name: usize) -> *mut c_void;
     fn SetCursor(hcursor: *mut c_void) -> *mut c_void;
@@ -230,6 +247,7 @@ enum HotkeySlot {
     FgUp,
     FgDown,
     FgMute,
+    AgcToggle,
     AppUp(usize),
     AppDown(usize),
     AppMute(usize),
@@ -262,6 +280,7 @@ enum HitAction {
     RemoveAppHotkey(usize),
     AddDeviceHotkeyPicker,
     RemoveDeviceHotkey(usize),
+    PickDeviceIcon(usize),
     SaveAndApply,
     Cancel,
 }
@@ -291,6 +310,9 @@ enum StepId {
     OsdHIndent,
     OsdSec,
     VolumeLimit,
+    AgcTargetDb,
+    AgcMaxBoostDb,
+    AgcMaxCutDb,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +332,7 @@ enum PostAction {
     SaveAndClose(fn(AppConfig), AppConfig),
     PickAppToAdd,
     PickDeviceToAdd,
+    PickDeviceIcon(usize),
 }
 
 pub fn scaled_settings_client_size(dpi: u32) -> (i32, i32) {
@@ -323,6 +346,7 @@ struct SettingsState {
     launch_at_startup: bool,
     initial_launch_at_startup: bool,
     devices: Vec<AudioDevice>,
+    dev_icon_previews: HashMap<(usize, String, i32), *mut c_void>,
     tab: SettingsTab,
     recording: Option<HotkeySlot>,
     focused_text: Option<TextField>,
@@ -427,6 +451,7 @@ pub fn open_settings(
             launch_at_startup: startup_on,
             initial_launch_at_startup: startup_on,
             devices,
+            dev_icon_previews: HashMap::new(),
             tab: SettingsTab::General,
             recording: None,
             focused_text: None,
@@ -458,6 +483,14 @@ pub fn close_settings_if_open() {
 }
 
 impl SettingsState {
+    fn clear_dev_icon_previews(&mut self) {
+        for (_, h) in self.dev_icon_previews.drain() {
+            if !h.is_null() {
+                unsafe { DestroyIcon(h) };
+            }
+        }
+    }
+
     fn scale(&self) -> f32 {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 }
@@ -473,6 +506,7 @@ impl SettingsState {
             HotkeySlot::FgUp => &self.draft.fg_volume_up_hotkey,
             HotkeySlot::FgDown => &self.draft.fg_volume_down_hotkey,
             HotkeySlot::FgMute => &self.draft.fg_volume_mute_hotkey,
+            HotkeySlot::AgcToggle => &self.draft.agc_toggle_hotkey,
             HotkeySlot::AppUp(i) => self.draft.app_hotkeys.get(*i).map(|h| h.primary_hotkey.as_str()).unwrap_or(""),
             HotkeySlot::AppDown(i) => self.draft.app_hotkeys.get(*i).map(|h| h.secondary_hotkey.as_str()).unwrap_or(""),
             HotkeySlot::AppMute(i) => self.draft.app_hotkeys.get(*i).map(|h| h.mute_hotkey.as_str()).unwrap_or(""),
@@ -493,6 +527,7 @@ impl SettingsState {
             HotkeySlot::FgUp => self.draft.fg_volume_up_hotkey = val,
             HotkeySlot::FgDown => self.draft.fg_volume_down_hotkey = val,
             HotkeySlot::FgMute => self.draft.fg_volume_mute_hotkey = val,
+            HotkeySlot::AgcToggle => self.draft.agc_toggle_hotkey = val,
             HotkeySlot::AppUp(i) => {
                 if let Some(h) = self.draft.app_hotkeys.get_mut(i) {
                     h.primary_hotkey = val;
@@ -555,12 +590,15 @@ impl SettingsState {
             },
             HitAction::StepField(id, delta) => match id {
                 StepId::VolumeStep => self.draft.volume_step = (self.draft.volume_step as i32 + delta).clamp(1, 20) as u32,
-                StepId::WindowWidth => self.draft.window_width = (self.draft.window_width + delta * 16).clamp(340, 560),
+                StepId::WindowWidth => self.draft.window_width = (self.draft.window_width + delta * 16).clamp(340, 900),
                 StepId::ScreenIndex => self.draft.selected_screen_index = (self.draft.selected_screen_index as i32 + delta).clamp(0, 5) as usize,
                 StepId::OsdVIndent => self.draft.osd_vertical_indent = (self.draft.osd_vertical_indent + delta * 4).clamp(0, 400),
                 StepId::OsdHIndent => self.draft.osd_horizontal_indent = (self.draft.osd_horizontal_indent + delta * 4).clamp(0, 400),
                 StepId::OsdSec => self.draft.osd_display_sec = (self.draft.osd_display_sec as i32 + delta).clamp(1, 15) as u32,
                 StepId::VolumeLimit => self.draft.volume_limit = (self.draft.volume_limit as i32 + delta * 5).clamp(10, 100) as u32,
+                StepId::AgcTargetDb => self.draft.agc_target_db = (self.draft.agc_target_db + delta).clamp(-24, -6),
+                StepId::AgcMaxBoostDb => self.draft.agc_max_boost_db = (self.draft.agc_max_boost_db as i32 + delta).clamp(0, 18) as u32,
+                StepId::AgcMaxCutDb => self.draft.agc_max_cut_db = (self.draft.agc_max_cut_db as i32 + delta).clamp(0, 24) as u32,
             },
             HitAction::CycleEnum(id) => match id {
                 EnumId::ThemeMode => {
@@ -645,6 +683,9 @@ impl SettingsState {
                     self.draft.device_hotkeys.remove(i);
                     self.recording = None;
                 }
+            }
+            HitAction::PickDeviceIcon(i) => {
+                return Some(PostAction::PickDeviceIcon(i));
             }
             HitAction::SaveAndApply => {
                 if self.launch_at_startup != self.initial_launch_at_startup {
@@ -927,6 +968,7 @@ impl SettingsState {
                         (HotkeySlot::FgUp, tr("Активное окно +", "Foreground app +")),
                         (HotkeySlot::FgDown, tr("Активное окно -", "Foreground app -")),
                         (HotkeySlot::FgMute, tr("Mute активного окна", "Foreground app mute")),
+                        (HotkeySlot::AgcToggle, tr("Выравнивание звука (дБ)", "Toggle Auto-Leveler (dB)")),
                     ];
                     for (slot, label) in rows {
                         if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
@@ -1180,6 +1222,12 @@ impl SettingsState {
                     draw_toggle(&mut self.hits, y, tr("Сохранять баланс каналов", "Prevent resetting volume balance"), self.draft.prevent_balance_reset, ToggleId::PreventBalance);
                     y += row_h;
                     draw_text_input(&mut self.hits, y, tr("Музыкальное приложение (exe)", "Music app name (exe)"), &self.draft.music_app_name, self.focused_text == Some(TextField::MusicAppName), TextField::MusicAppName);
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: цель (дБ)", "Auto-Leveler: target (dB)"), &format!("{} dB", self.draft.agc_target_db), StepId::AgcTargetDb);
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: макс. усиление", "Auto-Leveler: max boost"), &format!("+{} dB", self.draft.agc_max_boost_db), StepId::AgcMaxBoostDb);
+                    y += row_h;
+                    draw_stepper(&mut self.hits, y, tr("Автовыравнивание: макс. ослабление", "Auto-Leveler: max cut"), &format!("-{} dB", self.draft.agc_max_cut_db), StepId::AgcMaxCutDb);
                     y += row_h + sc(8);
                     SelectObject(mem_dc, f_bold);
                     Self::draw_text(mem_dc, tr("Устройства в цикле переключения:", "Devices in cycle list:"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
@@ -1256,6 +1304,87 @@ impl SettingsState {
                         }
                         y += row_h;
                     }
+                    // Per-device custom icons (mixer & tray)
+                    y += sc(8);
+                    if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                        SelectObject(mem_dc, f_bold);
+                        Self::draw_text(
+                            mem_dc,
+                            tr("Иконки устройств (панель и трей):", "Device icons (mixer & tray):"),
+                            Rect { left: lx, top: y, right: rx, bottom: y + row_h },
+                            pal.text_dim.colorref(),
+                            DT_LEFT,
+                        );
+                        SelectObject(mem_dc, f_body);
+                    }
+                    y += row_h;
+                    let ico_sz = sc(18).max(16);
+                    for idx in 0..self.devices.len() {
+                        if y >= card_rc.top + sc(4) && y + row_h <= card_rc.bottom - sc(2) {
+                            let (dev_id, dev_name, dev_ip, dev_ff) = {
+                                let d = &self.devices[idx];
+                                (d.id.clone(), d.name.clone(), d.icon_path.clone(), d.form_factor)
+                            };
+                            let spec = self.draft.get_device_icon_spec(&dev_id).to_string();
+                            let key = (idx, spec.clone(), ico_sz);
+                            let hicon = *self
+                                .dev_icon_previews
+                                .entry(key)
+                                .or_insert_with(|| icons::load_device_hicon(&spec, &dev_ip, dev_ff, ico_sz));
+                            if !hicon.is_null() {
+                                DrawIconEx(
+                                    mem_dc,
+                                    lx,
+                                    y + (row_h - ico_sz) / 2,
+                                    hicon,
+                                    ico_sz,
+                                    ico_sz,
+                                    0,
+                                    ptr::null_mut(),
+                                    DI_NORMAL,
+                                );
+                            }
+                            Self::draw_text(
+                                mem_dc,
+                                &dev_name,
+                                Rect { left: lx + sc(26), top: y, right: rx - sc(182), bottom: y + row_h },
+                                pal.text.colorref(),
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
+                            let brc = Rect { left: rx - sc(174), top: y + sc(4), right: rx, bottom: y + row_h - sc(4) };
+                            let b_idx = self.hits.len();
+                            self.hits.push(Hit { rc: brc, action: HitAction::PickDeviceIcon(idx) });
+                            let b_hov = hover_idx == Some(b_idx);
+                            let b_prs = pressed_idx == Some(b_idx);
+                            if let Some(ref g) = gp {
+                                let bg = if b_prs {
+                                    pal.header_btn_pressed.argb(255)
+                                } else if b_hov {
+                                    pal.header_btn_hover.argb(255)
+                                } else {
+                                    pal.header_btn_bg.argb(255)
+                                };
+                                let bc = if b_prs {
+                                    pal.accent.argb(255)
+                                } else if b_hov {
+                                    pal.border_hover.argb(255)
+                                } else {
+                                    pal.border.argb(255)
+                                };
+                                g.fill_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, bg);
+                                g.stroke_round_rect(brc.left as f32, brc.top as f32, (brc.right - brc.left) as f32, (brc.bottom - brc.top) as f32, sc(5) as f32, if b_hov || b_prs { 1.2 } else { 1.0 }, bc);
+                            }
+                            let label = icons::icon_preset_label(&spec, is_en_local);
+                            Self::draw_text(
+                                mem_dc,
+                                &label,
+                                Rect { left: brc.left + sc(6), top: brc.top, right: brc.right - sc(6), bottom: brc.bottom },
+                                pal.text.colorref(),
+                                DT_CENTER | DT_END_ELLIPSIS,
+                            );
+                        }
+                        y += row_h;
+                    }
                 }
             }
 
@@ -1319,8 +1448,9 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
     }
     if msg == WM_DESTROY {
         if !SETTINGS.is_null() {
-            let owned = Box::from_raw(SETTINGS);
+            let mut owned = Box::from_raw(SETTINGS);
             SETTINGS = ptr::null_mut();
+            owned.clear_dev_icon_previews();
             (owned.on_close)();
         }
         return 0;
@@ -1509,6 +1639,58 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                                 vol_up_hotkey: String::new(),
                                                 vol_down_hotkey: String::new(),
                                             });
+                                            InvalidateRect(hwnd, ptr::null(), 0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PostAction::PickDeviceIcon(dev_idx) => {
+                        let info_opt = {
+                            let st = &*SETTINGS;
+                            st.devices.get(dev_idx).map(|d| {
+                                (
+                                    d.id.clone(),
+                                    st.draft.get_device_icon_spec(&d.id).to_string(),
+                                    st.draft.language == AppLang::En,
+                                )
+                            })
+                        };
+                        if let Some((dev_id, cur_spec, is_en)) = info_opt {
+                            let menu = CreatePopupMenu();
+                            if !menu.is_null() {
+                                for (i, &(pid, ru, en)) in icons::ICON_PRESETS.iter().enumerate() {
+                                    let active = cur_spec.eq_ignore_ascii_case(pid);
+                                    let flags = MF_STRING | if active { MF_CHECKED } else { 0 };
+                                    AppendMenuW(menu, flags, 300 + i, wide(if is_en { en } else { ru }).as_ptr());
+                                }
+                                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                                let file_active = cur_spec.to_ascii_lowercase().starts_with("file:");
+                                AppendMenuW(
+                                    menu,
+                                    MF_STRING | if file_active { MF_CHECKED } else { 0 },
+                                    350,
+                                    wide(if is_en { "Choose file (.ico)..." } else { "Выбрать файл (.ico)..." }).as_ptr(),
+                                );
+                                let mut pt = Point::default();
+                                GetCursorPos(&mut pt);
+                                SetForegroundWindow(hwnd);
+                                let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                                DestroyMenu(menu);
+                                if !SETTINGS.is_null() {
+                                    if cmd >= 300 && cmd < 300 + icons::ICON_PRESETS.len() {
+                                        let preset_id = icons::ICON_PRESETS[cmd - 300].0;
+                                        let st = &mut *SETTINGS;
+                                        st.draft.set_device_icon_spec(&dev_id, preset_id.to_string());
+                                        st.clear_dev_icon_previews();
+                                        InvalidateRect(hwnd, ptr::null(), 0);
+                                    } else if cmd == 350 {
+                                        if let Some(chosen) = icons::pick_ico_file_dialog(hwnd, is_en) {
+                                            let st = &mut *SETTINGS;
+                                            st.draft.set_device_icon_spec(&dev_id, format!("file:{chosen}"));
+                                            st.clear_dev_icon_previews();
                                             InvalidateRect(hwnd, ptr::null(), 0);
                                         }
                                     }

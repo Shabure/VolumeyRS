@@ -28,6 +28,7 @@ type FnDrawPath = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_voi
 type FnFillEllipse = unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
 type FnDrawEllipse = unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
 type FnFillRect = unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnDrawLine = unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
 
 struct GpApi {
     create_from_hdc: FnCreateFromHdc,
@@ -47,6 +48,7 @@ struct GpApi {
     fill_ellipse: FnFillEllipse,
     draw_ellipse: FnDrawEllipse,
     fill_rect: FnFillRect,
+    draw_line: FnDrawLine,
 }
 
 #[link(name = "kernel32")]
@@ -101,6 +103,7 @@ fn api() -> Option<&'static GpApi> {
             fill_ellipse: sym(h, b"GdipFillEllipse\0")?,
             draw_ellipse: sym(h, b"GdipDrawEllipse\0")?,
             fill_rect: sym(h, b"GdipFillRectangle\0")?,
+            draw_line: sym(h, b"GdipDrawLine\0")?,
         })
     })
     .as_ref()
@@ -207,6 +210,16 @@ impl GpCanvas {
             let mut pen: *mut c_void = ptr::null_mut();
             if (self.api.create_pen1)(argb, width, 2, &mut pen) == 0 && !pen.is_null() {
                 let _ = (self.api.draw_ellipse)(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0);
+                let _ = (self.api.delete_pen)(pen);
+            }
+        }
+    }
+
+    pub fn stroke_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb: u32) {
+        unsafe {
+            let mut pen: *mut c_void = ptr::null_mut();
+            if (self.api.create_pen1)(argb, width, 2, &mut pen) == 0 && !pen.is_null() {
+                let _ = (self.api.draw_line)(self.g, pen, x1, y1, x2, y2);
                 let _ = (self.api.delete_pen)(pen);
             }
         }

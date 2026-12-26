@@ -166,6 +166,10 @@ pub struct AppConfig {
     pub sync_app_volume: bool,
     pub prevent_balance_reset: bool,
     pub music_app_name: String,
+    pub agc_target_db: i32,
+    pub agc_max_boost_db: u32,
+    pub agc_max_cut_db: u32,
+    pub agc_toggle_hotkey: String,
     pub popup_enabled: bool,
     pub always_on_top: bool,
     pub device_view_at_bottom: bool,
@@ -175,6 +179,7 @@ pub struct AppConfig {
     pub window_top: Option<i32>,
     pub window_left: Option<i32>,
     pub window_width: i32,
+    pub window_height: Option<i32>,
     pub selected_screen_index: usize,
     // OSD / notifications
     pub osd_enabled: bool,
@@ -194,8 +199,36 @@ pub struct AppConfig {
     pub fg_volume_mute_hotkey: String,
     // Lists
     pub cycle_devices: Vec<CycleDeviceEntry>,
+    pub device_icons: Vec<(String, String)>,
     pub app_hotkeys: Vec<EntityHotkey>,
     pub device_hotkeys: Vec<EntityHotkey>,
+}
+
+impl AppConfig {
+    pub fn get_device_icon_spec(&self, dev_id: &str) -> &str {
+        self.device_icons
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(dev_id))
+            .map(|(_, spec)| spec.as_str())
+            .unwrap_or("auto")
+    }
+
+    pub fn set_device_icon_spec(&mut self, dev_id: &str, spec: String) {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            self.device_icons.retain(|(id, _)| !id.eq_ignore_ascii_case(dev_id));
+            return;
+        }
+        if let Some((_, existing)) = self
+            .device_icons
+            .iter_mut()
+            .find(|(id, _)| id.eq_ignore_ascii_case(dev_id))
+        {
+            *existing = trimmed.to_string();
+        } else {
+            self.device_icons.push((dev_id.to_string(), trimmed.to_string()));
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -210,6 +243,10 @@ impl Default for AppConfig {
             sync_app_volume: false,
             prevent_balance_reset: true,
             music_app_name: String::new(),
+            agc_target_db: -14,
+            agc_max_boost_db: 12,
+            agc_max_cut_db: 18,
+            agc_toggle_hotkey: String::new(),
             popup_enabled: true,
             always_on_top: true,
             device_view_at_bottom: false,
@@ -219,6 +256,7 @@ impl Default for AppConfig {
             window_top: None,
             window_left: None,
             window_width: 392,
+            window_height: None,
             selected_screen_index: 0,
             osd_enabled: false,
             osd_position: OsdPosition::BottomRight,
@@ -235,6 +273,7 @@ impl Default for AppConfig {
             fg_volume_down_hotkey: String::new(),
             fg_volume_mute_hotkey: String::new(),
             cycle_devices: Vec::new(),
+            device_icons: Vec::new(),
             app_hotkeys: Vec::new(),
             device_hotkeys: Vec::new(),
         }
@@ -531,6 +570,7 @@ fn parse_device_hotkey(val: &str) -> Option<EntityHotkey> {
 pub fn parse_ini(content: &str) -> AppConfig {
     let mut cfg = AppConfig::default();
     let mut indexed_devices: Vec<(usize, CycleDeviceEntry)> = Vec::new();
+    let mut indexed_dev_icons: Vec<(usize, (String, String))> = Vec::new();
     let mut indexed_app_hks: Vec<(usize, EntityHotkey)> = Vec::new();
     let mut indexed_dev_hks: Vec<(usize, EntityHotkey)> = Vec::new();
 
@@ -566,6 +606,22 @@ pub fn parse_ini(content: &str) -> AppConfig {
                 cfg.prevent_balance_reset = parse_bool(val, cfg.prevent_balance_reset)
             }
             "music_app_name" => cfg.music_app_name = val.to_string(),
+            "agc_target_db" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    cfg.agc_target_db = v.clamp(-24, -6);
+                }
+            }
+            "agc_max_boost_db" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_max_boost_db = v.clamp(0, 18);
+                }
+            }
+            "agc_max_cut_db" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    cfg.agc_max_cut_db = v.clamp(0, 24);
+                }
+            }
+            "agc_toggle_hotkey" => cfg.agc_toggle_hotkey = val.to_string(),
             "popup_enabled" => cfg.popup_enabled = parse_bool(val, cfg.popup_enabled),
             "always_on_top" => cfg.always_on_top = parse_bool(val, cfg.always_on_top),
             "device_view_at_bottom" => {
@@ -584,7 +640,15 @@ pub fn parse_ini(content: &str) -> AppConfig {
             "window_left" => cfg.window_left = val.parse::<i32>().ok(),
             "window_width" => {
                 if let Ok(w) = val.parse::<i32>() {
-                    cfg.window_width = w.clamp(340, 560);
+                    cfg.window_width = w.clamp(340, 900);
+                }
+            }
+            "window_height" => {
+                let low = val.trim().to_ascii_lowercase();
+                if low.is_empty() || low == "auto" || low == "0" {
+                    cfg.window_height = None;
+                } else if let Ok(h) = val.parse::<i32>() {
+                    cfg.window_height = Some(h.clamp(240, 900));
                 }
             }
             "selected_screen_index" => {
@@ -633,6 +697,16 @@ pub fn parse_ini(content: &str) -> AppConfig {
                             indexed_devices.push((idx, CycleDeviceEntry { id, name }));
                         }
                     }
+                } else if let Some(num_s) = other.strip_prefix("device_icon_") {
+                    if let Ok(idx) = num_s.parse::<usize>() {
+                        if let Some(sep) = val.find('|') {
+                            let id = unescape_ini_pipe(val[..sep].trim());
+                            let spec = unescape_ini_pipe(val[sep + 1..].trim());
+                            if !id.is_empty() && !spec.is_empty() {
+                                indexed_dev_icons.push((idx, (id, spec)));
+                            }
+                        }
+                    }
                 } else if let Some(num_s) = other.strip_prefix("app_hotkey_") {
                     if let Ok(idx) = num_s.parse::<usize>() {
                         if let Some(e) = parse_app_hotkey(val) {
@@ -651,6 +725,8 @@ pub fn parse_ini(content: &str) -> AppConfig {
     }
     indexed_devices.sort_by_key(|(i, _)| *i);
     cfg.cycle_devices = indexed_devices.into_iter().map(|(_, e)| e).collect();
+    indexed_dev_icons.sort_by_key(|(i, _)| *i);
+    cfg.device_icons = indexed_dev_icons.into_iter().map(|(_, e)| e).collect();
     indexed_app_hks.sort_by_key(|(i, _)| *i);
     cfg.app_hotkeys = indexed_app_hks.into_iter().map(|(_, e)| e).collect();
     indexed_dev_hks.sort_by_key(|(i, _)| *i);
@@ -670,6 +746,10 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("sync_app_volume={}\n", cfg.sync_app_volume));
     out.push_str(&format!("prevent_balance_reset={}\n", cfg.prevent_balance_reset));
     out.push_str(&format!("music_app_name={}\n", cfg.music_app_name));
+    out.push_str(&format!("agc_target_db={}\n", cfg.agc_target_db.clamp(-24, -6)));
+    out.push_str(&format!("agc_max_boost_db={}\n", cfg.agc_max_boost_db.clamp(0, 18)));
+    out.push_str(&format!("agc_max_cut_db={}\n", cfg.agc_max_cut_db.clamp(0, 24)));
+    out.push_str(&format!("agc_toggle_hotkey={}\n", cfg.agc_toggle_hotkey));
     out.push_str(&format!("popup_enabled={}\n", cfg.popup_enabled));
     out.push_str(&format!("always_on_top={}\n", cfg.always_on_top));
     out.push_str(&format!("device_view_at_bottom={}\n", cfg.device_view_at_bottom));
@@ -685,7 +765,10 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     if let Some(l) = cfg.window_left {
         out.push_str(&format!("window_left={l}\n"));
     }
-    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(340, 560)));
+    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(340, 900)));
+    if let Some(h) = cfg.window_height {
+        out.push_str(&format!("window_height={}\n", h.clamp(240, 900)));
+    }
     out.push_str(&format!("selected_screen_index={}\n", cfg.selected_screen_index));
     out.push_str(&format!("osd_enabled={}\n", cfg.osd_enabled));
     out.push_str(&format!("osd_position={}\n", cfg.osd_position.as_str()));
@@ -707,6 +790,14 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
             i + 1,
             escape_ini_pipe(&d.id),
             escape_ini_pipe(&d.name)
+        ));
+    }
+    for (i, (id, spec)) in cfg.device_icons.iter().enumerate() {
+        out.push_str(&format!(
+            "device_icon_{}={} | {}\n",
+            i + 1,
+            escape_ini_pipe(id),
+            escape_ini_pipe(spec)
         ));
     }
     for (i, h) in cfg.app_hotkeys.iter().enumerate() {
@@ -997,6 +1088,10 @@ mod tests {
             sync_app_volume: true,
             prevent_balance_reset: true,
             music_app_name: "spotify.exe".to_string(),
+            agc_target_db: -16,
+            agc_max_boost_db: 10,
+            agc_max_cut_db: 15,
+            agc_toggle_hotkey: "Ctrl+Alt+A".to_string(),
             popup_enabled: true,
             always_on_top: false,
             device_view_at_bottom: true,
@@ -1006,6 +1101,7 @@ mod tests {
             window_top: Some(250),
             window_left: Some(1200),
             window_width: 440,
+            window_height: Some(420),
             selected_screen_index: 1,
             osd_enabled: true,
             osd_position: OsdPosition::TopLeft,
@@ -1031,6 +1127,7 @@ mod tests {
                     name: "Колонка BT (Mini Stereo)".to_string(),
                 },
             ],
+            device_icons: vec![("{id1}".to_string(), "headset".to_string())],
             app_hotkeys: vec![EntityHotkey {
                 target_key: "chrome.exe".to_string(),
                 label: "Chrome".to_string(),
@@ -1060,6 +1157,11 @@ mod tests {
         assert!(p.sync_app_volume);
         assert!(p.prevent_balance_reset);
         assert_eq!(p.music_app_name, "spotify.exe");
+        assert_eq!(p.agc_target_db, -16);
+        assert_eq!(p.agc_max_boost_db, 10);
+        assert_eq!(p.agc_max_cut_db, 15);
+        assert_eq!(p.agc_toggle_hotkey, "Ctrl+Alt+A");
+        assert_eq!(p.get_device_icon_spec("{id1}"), "headset");
         assert!(!p.always_on_top);
         assert!(p.device_view_at_bottom);
         assert!(p.display_device_icon_at_tray);
@@ -1068,6 +1170,7 @@ mod tests {
         assert_eq!(p.window_top, Some(250));
         assert_eq!(p.window_left, Some(1200));
         assert_eq!(p.window_width, 440);
+        assert_eq!(p.window_height, Some(420));
         assert_eq!(p.selected_screen_index, 1);
         assert_eq!(p.osd_position, OsdPosition::TopLeft);
         assert_eq!(p.osd_vertical_indent, 32);
@@ -1168,6 +1271,41 @@ mod tests {
         assert!(format_hotkey_from_vk(MOD_CONTROL, 0x11).is_none());
         assert!(parse_hotkey("Ctrl+UnknownKey").is_err());
         assert!(parse_hotkey("Ctrl+").is_err());
+    }
+
+    #[test]
+    fn device_icons_and_agc_settings_roundtrip_and_clamp() {
+        let mut cfg = AppConfig::default();
+        cfg.agc_target_db = -16;
+        cfg.agc_max_boost_db = 10;
+        cfg.agc_max_cut_db = 20;
+        cfg.agc_toggle_hotkey = "Ctrl+Alt+L".to_string();
+        cfg.set_device_icon_spec("{dev-1}", "headset".to_string());
+        cfg.set_device_icon_spec("{dev-2}", r"file:C:\Icons\My|Speakers.ico".to_string());
+        assert_eq!(cfg.get_device_icon_spec("{dev-1}"), "headset");
+        assert_eq!(cfg.get_device_icon_spec("{missing}"), "auto");
+
+        let ini = serialize_ini(&cfg);
+        let parsed = parse_ini(&ini);
+        assert_eq!(parsed.agc_target_db, -16);
+        assert_eq!(parsed.agc_max_boost_db, 10);
+        assert_eq!(parsed.agc_max_cut_db, 20);
+        assert_eq!(parsed.agc_toggle_hotkey, "Ctrl+Alt+L");
+        assert_eq!(parsed.get_device_icon_spec("{DEV-1}"), "headset");
+        assert_eq!(
+            parsed.get_device_icon_spec("{dev-2}"),
+            r"file:C:\Icons\My|Speakers.ico"
+        );
+
+        let mut p2 = parsed;
+        p2.set_device_icon_spec("{dev-1}", "auto".to_string());
+        assert_eq!(p2.get_device_icon_spec("{dev-1}"), "auto");
+        assert_eq!(p2.device_icons.len(), 1);
+
+        let clamped = parse_ini("agc_target_db=-99\nagc_max_boost_db=99\nagc_max_cut_db=99\n");
+        assert_eq!(clamped.agc_target_db, -24);
+        assert_eq!(clamped.agc_max_boost_db, 18);
+        assert_eq!(clamped.agc_max_cut_db, 24);
     }
 
     #[test]

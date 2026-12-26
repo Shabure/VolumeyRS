@@ -1,9 +1,11 @@
-use crate::audio::{self, AudioDevice, AudioSession, DragCache};
+use crate::agc::{AgcParams, AgcState};
+use crate::audio::{self, AgcHandle, AudioDevice, AudioSession, DragCache};
 use crate::config::{
     ini_path_next_to_exe, load_config, parse_hotkey, save_config, AppConfig, AppLang, OsdPosition,
     MOD_NOREPEAT,
 };
 use crate::gdiplus::GpCanvas;
+use crate::icons;
 use crate::settings_ui;
 use crate::theme::{apply_dwm_frame, effective_is_dark, is_light_taskbar, Palette};
 use std::collections::HashMap;
@@ -83,8 +85,16 @@ const SHGFI_SMALLICON: u32 = 0x0000_0001;
 const DI_NORMAL: u32 = 0x0003;
 const VK_ESCAPE: usize = 0x1B;
 const IDC_ARROW: usize = 32512;
+const IDC_SIZENWSE: usize = 32642;
+const IDC_SIZENESW: usize = 32643;
+const IDC_SIZEWE: usize = 32644;
+const IDC_SIZENS: usize = 32645;
 const IDC_SIZEALL: usize = 32646;
 const IDC_HAND: usize = 32649;
+const RESIZE_LEFT: u8 = 1;
+const RESIZE_RIGHT: u8 = 2;
+const RESIZE_TOP: u8 = 4;
+const RESIZE_BOTTOM: u8 = 8;
 const MAX_ICON_CACHE: usize = 64;
 
 const HK_CYCLE_DEVICES: i32 = 1;
@@ -95,6 +105,7 @@ const HK_MUTE: i32 = 5;
 const HK_FG_UP: i32 = 6;
 const HK_FG_DOWN: i32 = 7;
 const HK_FG_MUTE: i32 = 8;
+const HK_AGC_TOGGLE: i32 = 9;
 const HK_APP_BASE: i32 = 100; // stride 3: up, down, mute
 const HK_DEV_BASE: i32 = 500; // stride 4: activate, mute, vol_up, vol_down
 
@@ -107,11 +118,14 @@ const CMD_RELOAD_INI: usize = 1006;
 const CMD_EXIT: usize = 1007;
 const CMD_WIN_SOUND_SETTINGS: usize = 1008;
 const CMD_SOUND_CPL: usize = 1009;
+const CMD_TOGGLE_AGC: usize = 1010;
+const CMD_TOGGLE_TRAY_DEV_ICON: usize = 1011;
 const CMD_DEV_BASE: usize = 2000;
 
 const TIMER_OSD_HIDE: usize = 10;
 const TIMER_SMOKE_EXIT: usize = 11;
 const TIMER_TRAY_SYNC: usize = 12;
+const TIMER_AGC: usize = 13;
 
 #[repr(C)]
 struct WndClassExW {
@@ -690,10 +704,78 @@ enum DragTarget {
     Master,
     Session(String),
     WindowMove(i32, i32), // cursor offset inside window
+    WindowResize {
+        edge: u8,
+        start_cursor: Point,
+        start_rect: Rect,
+    },
+}
+
+pub fn detect_resize_edge(x: i32, y: i32, w: i32, h: i32, border: i32) -> u8 {
+    if w <= 0 || h <= 0 || border <= 0 {
+        return 0;
+    }
+    let corner = border * 2;
+    let mut edge = 0u8;
+    let near_l = x >= 0 && x < border;
+    let near_r = x >= w - border && x < w;
+    let near_t = y >= 0 && y < border;
+    let near_b = y >= h - border && y < h;
+    if near_l { edge |= RESIZE_LEFT; }
+    if near_r { edge |= RESIZE_RIGHT; }
+    if near_t { edge |= RESIZE_TOP; }
+    if near_b { edge |= RESIZE_BOTTOM; }
+    // Slightly wider grab zones in all 4 corners for effortless diagonal resize.
+    if x >= w - corner && x < w && y >= h - corner && y < h {
+        edge = RESIZE_RIGHT | RESIZE_BOTTOM;
+    } else if x >= 0 && x < corner && y >= h - corner && y < h {
+        edge = RESIZE_LEFT | RESIZE_BOTTOM;
+    } else if x >= w - corner && x < w && y >= 0 && y < corner {
+        edge = RESIZE_RIGHT | RESIZE_TOP;
+    } else if x >= 0 && x < corner && y >= 0 && y < corner {
+        edge = RESIZE_LEFT | RESIZE_TOP;
+    }
+    edge
+}
+
+pub fn compute_resized_rect(
+    start: Rect,
+    edge: u8,
+    dx: i32,
+    dy: i32,
+    min_w: i32,
+    max_w: i32,
+    min_h: i32,
+    max_h: i32,
+) -> Rect {
+    let lo_w = min_w.min(max_w);
+    let hi_w = max_w.max(min_w);
+    let lo_h = min_h.min(max_h);
+    let hi_h = max_h.max(min_h);
+    let mut left = start.left;
+    let mut right = start.right;
+    let mut top = start.top;
+    let mut bottom = start.bottom;
+    if edge & RESIZE_RIGHT != 0 {
+        let w = (start.right - start.left + dx).clamp(lo_w, hi_w);
+        right = left + w;
+    } else if edge & RESIZE_LEFT != 0 {
+        let w = (start.right - start.left - dx).clamp(lo_w, hi_w);
+        left = right - w;
+    }
+    if edge & RESIZE_BOTTOM != 0 {
+        let h = (start.bottom - start.top + dy).clamp(lo_h, hi_h);
+        bottom = top + h;
+    } else if edge & RESIZE_TOP != 0 {
+        let h = (start.bottom - start.top - dy).clamp(lo_h, hi_h);
+        top = bottom - h;
+    }
+    Rect { left, top, right, bottom }
 }
 
 #[derive(Clone)]
 enum HitKind {
+    HeaderAgc,
     HeaderSettings,
     DevicePill(String),
     MasterMute,
@@ -714,10 +796,11 @@ struct AppState {
     popup_hwnd: *mut c_void,
     osd_hwnd: *mut c_void,
     icons: [*mut c_void; 6],
-    dev_icon_cache: HashMap<u16, *mut c_void>,
+    popup_dev_icons: HashMap<(String, String, String, i32), *mut c_void>,
+    tray_dev_icon: Option<((String, String, bool, i32), *mut c_void)>,
     light_taskbar: bool,
     dark_popup: bool,
-    last_icon_key: (u16, bool, bool), // (glyph, muted, light_taskbar)
+    last_icon_key: (String, String, bool, bool, bool, u16),
     last_tray_tip: String,
     taskbar_created_msg: u32,
     devices: Vec<AudioDevice>,
@@ -725,6 +808,9 @@ struct AppState {
     selected_dev_id: Option<String>,
     master_vol: u32,
     master_muted: bool,
+    agc_state: AgcState,
+    agc_handle: Option<AgcHandle>,
+    last_agc_repaint_tick: u64,
     hits: Vec<HitRect>,
     hover_idx: Option<usize>,
     pressed_idx: Option<usize>,
@@ -740,6 +826,31 @@ struct AppState {
     last_deactivate_tick: u64,
     last_self_osd_tick: u64,
     last_synced_vol_state: Option<(String, u32, bool)>,
+}
+
+pub fn format_tray_tooltip(dev_name: &str, vol: u32, muted: bool, lang: AppLang) -> String {
+    if muted {
+        if lang == AppLang::En {
+            format!("{dev_name}: Muted")
+        } else {
+            format!("{dev_name}: Без звука")
+        }
+    } else {
+        format!("{dev_name}: {vol}%")
+    }
+}
+
+fn format_agc_btn_label(active: bool, gain_db: f32, is_en: bool) -> String {
+    if !active {
+        return if is_en { "Auto dB" } else { "Авто dB" }.to_string();
+    }
+    let g = gain_db.round() as i32;
+    let sign = if g > 0 { "+" } else { "" };
+    if is_en {
+        format!("Auto {sign}{g}dB")
+    } else {
+        format!("Авто {sign}{g}dB")
+    }
 }
 
 static mut STATE: *mut AppState = ptr::null_mut();
@@ -817,7 +928,10 @@ fn render_popup_surface(
     hover_idx: Option<usize>,
     pressed_idx: Option<usize>,
     hotkey_failures: &[String],
+    agc_active: bool,
+    agc_gain_db: f32,
     icon_lookup: &mut dyn FnMut(&str) -> *mut c_void,
+    dev_icon_lookup: &mut dyn FnMut(&AudioDevice) -> *mut c_void,
 ) -> (Vec<HitRect>, i32, Rect) {
     let sc = |v: i32| ((v as f32) * s).round() as i32;
     let is_en = cfg.language == AppLang::En;
@@ -843,23 +957,60 @@ fn render_popup_surface(
         let inner_w = w - pad * 2;
         let mut y = sc(10);
 
-        // Header bar (draggable + Settings gear + optional hotkey warning badge)
+        // Header bar (draggable + AGC toggle + Settings gear + optional hotkey warning badge)
         let hdr_h = sc(30);
+        let agc_w = sc(82);
+        let agc_rc = Rect { left: w - pad - sc(38) - agc_w, top: y + sc(2), right: w - pad - sc(38), bottom: y + hdr_h - sc(2) };
+        let title_right = if hotkey_failures.is_empty() { agc_rc.left - sc(8) } else { agc_rc.left - sc(38) };
         SelectObject(hdc, f_title);
         draw_text_line(
             hdc,
             t("Микшер громкости", "Volume Mixer"),
-            Rect { left: pad, top: y, right: w - pad - sc(68), bottom: y + hdr_h },
+            Rect { left: pad, top: y, right: title_right, bottom: y + hdr_h },
             pal.text.colorref(),
             DT_LEFT | DT_END_ELLIPSIS,
         );
         if !hotkey_failures.is_empty() {
-            let wrc = Rect { left: w - pad - sc(66), top: y + sc(4), right: w - pad - sc(38), bottom: y + hdr_h - sc(4) };
+            let wrc = Rect { left: agc_rc.left - sc(34), top: y + sc(4), right: agc_rc.left - sc(6), bottom: y + hdr_h - sc(4) };
             if let Some(ref g) = gp {
                 g.fill_round_rect(wrc.left as f32, wrc.top as f32, (wrc.right - wrc.left) as f32, (wrc.bottom - wrc.top) as f32, sc(6) as f32, pal.danger_bg.argb(255));
             }
             draw_glyph(hdc, f_mdl2_sm, f_title, 0xE7BA, wrc, pal.danger.colorref());
         }
+        let agc_idx = hits.len();
+        hits.push(HitRect { rc: agc_rc, kind: HitKind::HeaderAgc });
+        let a_hov = hover_idx == Some(agc_idx);
+        let a_prs = pressed_idx == Some(agc_idx);
+        if let Some(ref g) = gp {
+            let abg = if agc_active {
+                if a_prs { pal.border_selected.argb(220) } else if a_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) }
+            } else if a_prs {
+                pal.header_btn_pressed.argb(255)
+            } else if a_hov {
+                pal.header_btn_hover.argb(255)
+            } else {
+                pal.header_btn_bg.argb(255)
+            };
+            let abc = if agc_active || a_prs {
+                pal.accent.argb(255)
+            } else if a_hov {
+                pal.border_hover.argb(255)
+            } else {
+                pal.border.argb(255)
+            };
+            g.fill_round_rect(agc_rc.left as f32, agc_rc.top as f32, agc_w as f32, (agc_rc.bottom - agc_rc.top) as f32, sc(6) as f32, abg);
+            g.stroke_round_rect(agc_rc.left as f32, agc_rc.top as f32, agc_w as f32, (agc_rc.bottom - agc_rc.top) as f32, sc(6) as f32, if agc_active || a_prs || a_hov { 1.3 } else { 1.0 }, abc);
+        }
+        SelectObject(hdc, f_small);
+        let agc_lbl = format_agc_btn_label(agc_active, agc_gain_db, is_en);
+        draw_text_line(
+            hdc,
+            &agc_lbl,
+            agc_rc,
+            if agc_active { pal.text_on_accent.colorref() } else if a_hov { pal.text.colorref() } else { pal.text_dim.colorref() },
+            DT_CENTER | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, f_body);
         let gear_rc = Rect { left: w - pad - sc(32), top: y + sc(1), right: w - pad, bottom: y + hdr_h - sc(1) };
         let gear_idx = hits.len();
         hits.push(HitRect { rc: gear_rc, kind: HitKind::HeaderSettings });
@@ -885,12 +1036,12 @@ fn render_popup_surface(
         }
         draw_glyph(hdc, f_mdl2, f_body, 0xE713, gear_rc, pal.text.colorref());
         hits.push(HitRect {
-            rc: Rect { left: pad, top: y, right: w - pad - sc(36), bottom: y + hdr_h },
+            rc: Rect { left: pad, top: y, right: agc_rc.left - sc(4), bottom: y + hdr_h },
             kind: HitKind::HeaderDrag,
         });
         y += hdr_h + sc(8);
 
-        let draw_devices = |hits: &mut Vec<HitRect>, y_start: i32| -> i32 {
+        let mut draw_devices = |hits: &mut Vec<HitRect>, y_start: i32| -> i32 {
             let mut cy = y_start;
             let visible_rows = ((devices.len() + 1) / 2).clamp(1, 5) as i32;
             let max_show = (visible_rows * 2) as usize;
@@ -927,10 +1078,26 @@ fn render_popup_surface(
                     };
                     let bw = if is_prs { 1.4 } else if active || is_hov { 1.3 } else { 1.0 };
                     g.fill_round_rect(rc.left as f32, rc.top as f32, col_w as f32, pill_h as f32, sc(7) as f32, bg);
-                    g.stroke_round_rect(rc.left as f32, rc.top as f32, col_w as f32, pill_h as f32, sc(7) as f32, bw, bcol);
+                    g.stroke_round_rect(rc.left as f32 + 0.5, rc.top as f32 + 0.5, (col_w - 1) as f32, (pill_h - 1) as f32, sc(7) as f32, bw, bcol);
                 }
-                let icon_rc = Rect { left: rc.left + sc(6), top: rc.top, right: rc.left + sc(28), bottom: rc.bottom };
-                draw_glyph(hdc, f_mdl2, f_body, dev.glyph, icon_rc, if active { pal.accent.colorref() } else if is_hov { pal.text.colorref() } else { pal.text_dim.colorref() });
+                let dev_ico = dev_icon_lookup(dev);
+                if !dev_ico.is_null() {
+                    let isz = sc(18);
+                    DrawIconEx(
+                        hdc,
+                        rc.left + sc(7),
+                        rc.top + (pill_h - isz) / 2,
+                        dev_ico,
+                        isz,
+                        isz,
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                } else {
+                    let icon_rc = Rect { left: rc.left + sc(6), top: rc.top, right: rc.left + sc(28), bottom: rc.bottom };
+                    draw_glyph(hdc, f_mdl2, f_body, dev.glyph, icon_rc, if active { pal.accent.colorref() } else if is_hov { pal.text.colorref() } else { pal.text_dim.colorref() });
+                }
                 SelectObject(hdc, f_small);
                 draw_text_line(
                     hdc,
@@ -960,7 +1127,7 @@ fn render_popup_surface(
             let master_active = m_hov || m_prs || s_hov;
             if let Some(ref g) = gp {
                 g.fill_round_rect(mrc.left as f32, mrc.top as f32, inner_w as f32, mh as f32, sc(8) as f32, pal.card.argb(255));
-                g.stroke_round_rect(mrc.left as f32, mrc.top as f32, inner_w as f32, mh as f32, sc(8) as f32, if master_active { 1.1 } else { 1.0 }, if master_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                g.stroke_round_rect(mrc.left as f32 + 0.5, mrc.top as f32 + 0.5, (inner_w - 1) as f32, (mh - 1) as f32, sc(8) as f32, if master_active { 1.1 } else { 1.0 }, if master_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
             }
             let dev_label = devices
                 .iter()
@@ -1022,7 +1189,7 @@ fn render_popup_surface(
 
         let bottom_reserve = if cfg.device_view_at_bottom {
             let visible_rows = ((devices.len() + 1) / 2).clamp(1, 5) as i32;
-            visible_rows * sc(40) + sc(18)
+            visible_rows * sc(40) + sc(22)
         } else {
             sc(14)
         };
@@ -1035,14 +1202,24 @@ fn render_popup_surface(
         };
         let row_h = sc(48);
         let row_gap = sc(6);
-        let total_sess_h = (sessions.len() as i32) * (row_h + row_gap);
+        let total_sess_h = if sessions.is_empty() {
+            0
+        } else {
+            (sessions.len() as i32) * row_h + ((sessions.len() as i32) - 1) * row_gap
+        };
         let view_h = clip_rc.bottom - clip_rc.top;
         let max_scroll = (total_sess_h - view_h).max(0);
         let clamped_scroll = scroll_y.clamp(0, max_scroll);
 
-        // Hard clip scrollable session list so scrolled cards NEVER paint over Master or Devices.
+        // Expand GDI clip rect slightly so right/bottom card strokes are never shaved off by exclusive clip bounds.
         let saved = SaveDC(hdc);
-        IntersectClipRect(hdc, clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom);
+        IntersectClipRect(
+            hdc,
+            (clip_rc.left - sc(2)).max(1),
+            (clip_rc.top - sc(1)).max(1),
+            (clip_rc.right + sc(2)).min(w - 1),
+            (clip_rc.bottom + sc(2)).min(h - 1),
+        );
 
         let mut sy = clip_rc.top - clamped_scroll;
         for sess in sessions {
@@ -1056,7 +1233,7 @@ fn render_popup_surface(
                 } else {
                     None
                 };
-                let slider_rc = Rect { left: src.left + sc(48), top: src.top + sc(23), right: src.right - sc(14), bottom: src.top + sc(42) };
+                let slider_rc = Rect { left: src.left + sc(48), top: src.top + sc(23), right: src.right - sc(16), bottom: src.top + sc(42) };
                 let s_idx = if slider_rc.top >= clip_rc.top && slider_rc.bottom <= clip_rc.bottom {
                     let idx = hits.len();
                     hits.push(HitRect { rc: slider_rc, kind: HitKind::SessionSlider(sess.key.clone()) });
@@ -1071,7 +1248,7 @@ fn render_popup_surface(
 
                 if let Some(ref g) = gp {
                     g.fill_round_rect(src.left as f32, src.top as f32, (src.right - src.left) as f32, row_h as f32, sc(8) as f32, pal.card.argb(255));
-                    g.stroke_round_rect(src.left as f32, src.top as f32, (src.right - src.left) as f32, row_h as f32, sc(8) as f32, if row_active { 1.1 } else { 1.0 }, if row_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                    g.stroke_round_rect(src.left as f32 + 0.5, src.top as f32 + 0.5, (src.right - src.left - 1) as f32, (row_h - 1) as f32, sc(8) as f32, if row_active { 1.1 } else { 1.0 }, if row_active { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                 }
 
                 // Always draw rounded tactile plate behind both app icons (e.g. Firefox) and MDL2 glyphs.
@@ -1116,7 +1293,7 @@ fn render_popup_surface(
                 draw_text_line(
                     hdc,
                     &sess.display_name,
-                    Rect { left: src.left + sc(44), top: src.top + sc(4), right: src.right - sc(50), bottom: src.top + sc(23) },
+                    Rect { left: src.left + sc(44), top: src.top + sc(4), right: src.right - sc(60), bottom: src.top + sc(23) },
                     pal.text.colorref(),
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
@@ -1125,7 +1302,7 @@ fn render_popup_surface(
                 draw_text_line(
                     hdc,
                     &pct,
-                    Rect { left: src.right - sc(50), top: src.top + sc(4), right: src.right - sc(12), bottom: src.top + sc(23) },
+                    Rect { left: src.right - sc(58), top: src.top + sc(4), right: src.right - sc(12), bottom: src.top + sc(23) },
                     if sess.muted { pal.danger.colorref() } else if row_active { pal.text.colorref() } else { pal.text_dim.colorref() },
                     DT_RIGHT,
                 );
@@ -1157,6 +1334,14 @@ fn render_popup_surface(
 
         if cfg.device_view_at_bottom {
             let _ = draw_devices(&mut hits, clip_rc.bottom + sc(10));
+        }
+
+        // Subtle bottom-right resize grip cue.
+        if let Some(ref g) = gp {
+            let gcol = pal.text_dim.argb(120);
+            let sw = 1.2 * s;
+            g.stroke_line((w - sc(13)) as f32, (h - sc(4)) as f32, (w - sc(4)) as f32, (h - sc(13)) as f32, sw, gcol);
+            g.stroke_line((w - sc(8)) as f32, (h - sc(4)) as f32, (w - sc(4)) as f32, (h - sc(8)) as f32, sw, gcol);
         }
 
         drop(gp);
@@ -1201,6 +1386,8 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             volume: 68,
             muted: false,
             glyph: 0xE7F5,
+            icon_path: String::new(),
+            form_factor: 1,
         },
         AudioDevice {
             id: "dev2".to_string(),
@@ -1209,6 +1396,8 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             volume: 42,
             muted: false,
             glyph: 0xE702,
+            icon_path: String::new(),
+            form_factor: 1,
         },
     ];
     let sessions = vec![
@@ -1219,7 +1408,7 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             is_system_sounds: false,
             is_music: false,
             active: true,
-            volume: 82,
+            volume: 100,
             muted: false,
         },
         AudioSession {
@@ -1239,7 +1428,7 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             is_system_sounds: true,
             is_music: false,
             active: false,
-            volume: 50,
+            volume: 1,
             muted: false,
         },
     ];
@@ -1252,11 +1441,18 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             return Err("CreateDIBSection failed".to_string());
         }
         let old = SelectObject(dc, bm);
+        let ico_spk = icons::load_device_hicon("speakers", "", 1, 18);
+        let ico_hs = icons::load_device_hicon("headset", "", 5, 18);
         let mut null_icon = |_p: &str| ptr::null_mut();
-        // Show Firefox row mute tile hovered (hit index 6: 0=gear, 1=drag, 2..3=devices, 4=master mute, 5=master slider, 6=firefox mute).
+        let mut dev_icon = |d: &AudioDevice| {
+            if d.id == "dev1" { ico_spk } else { ico_hs }
+        };
+        // Highlight bottom row ("Системные звуки", hit 11) to QA right-border clipping, real device icons, AGC button, and resize grip.
         let _ = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, Some(6), None, &[], &mut null_icon,
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, Some(11), None, &[], true, 3.0, &mut null_icon, &mut dev_icon,
         );
+        if !ico_spk.is_null() { DestroyIcon(ico_spk); }
+        if !ico_hs.is_null() { DestroyIcon(ico_hs); }
         let _ = GdiFlush();
 
         let pixel_bytes = (w * h * 4) as usize;
@@ -1292,9 +1488,212 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
 
 impl AppState {
     fn clear_dev_icon_cache(&mut self) {
-        for (_, h) in self.dev_icon_cache.drain() {
+        for (_, h) in self.popup_dev_icons.drain() {
             if !h.is_null() {
                 unsafe { DestroyIcon(h) };
+            }
+        }
+        if let Some((_, h)) = self.tray_dev_icon.take() {
+            if !h.is_null() {
+                unsafe { DestroyIcon(h) };
+            }
+        }
+    }
+
+    fn load_popup_dev_icon(&mut self, dev: &AudioDevice, size_px: i32) -> *mut c_void {
+        let spec = self.cfg.get_device_icon_spec(&dev.id).to_string();
+        let sz = size_px.max(16);
+        let key = (dev.id.clone(), spec.clone(), dev.icon_path.clone(), sz);
+        if let Some(&h) = self.popup_dev_icons.get(&key) {
+            return h;
+        }
+        if self.popup_dev_icons.len() >= MAX_ICON_CACHE {
+            for (_, old_h) in self.popup_dev_icons.drain() {
+                if !old_h.is_null() {
+                    unsafe { DestroyIcon(old_h) };
+                }
+            }
+        }
+        let h = icons::load_device_hicon(&spec, &dev.icon_path, dev.form_factor, sz);
+        self.popup_dev_icons.insert(key, h);
+        h
+    }
+
+    fn enable_agc(&mut self) {
+        let params = AgcParams::from_config(&self.cfg);
+        match AgcHandle::open_default() {
+            Ok(h) => match h.get_vol_db_scalar_mute() {
+                Ok((base_db, base_scalar, _)) => {
+                    self.agc_state.start(h.device_id.clone(), base_db, base_scalar, params.target_db);
+                    self.agc_handle = Some(h);
+                    self.last_agc_repaint_tick = 0;
+                    unsafe { SetTimer(self.tray_hwnd, TIMER_AGC, 40, ptr::null_mut()) };
+                    let txt = if self.cfg.language == AppLang::En {
+                        "Auto-Leveler (dB): ON"
+                    } else {
+                        "Авто dB: ВКЛ"
+                    };
+                    self.show_osd(txt);
+                }
+                Err(e) => {
+                    crate::config::append_log(&format!("[ERROR] AGC get_vol failed: 0x{e:08X}"));
+                }
+            },
+            Err(e) => {
+                crate::config::append_log(&format!("[ERROR] AGC open_default failed: 0x{e:08X}"));
+            }
+        }
+    }
+
+    fn disable_agc(&mut self, restore: bool) {
+        unsafe { KillTimer(self.tray_hwnd, TIMER_AGC) };
+        if restore && self.agc_state.active {
+            if let Some(h) = self.agc_handle.take() {
+                let _ = h.set_vol_db(self.agc_state.base_db);
+                let restored_vol = (self.agc_state.base_scalar * 100.0).round() as u32;
+                if self.selected_dev_id.as_deref() == Some(self.agc_state.device_id.as_str()) {
+                    self.master_vol = restored_vol;
+                    self.update_tray_icon(false);
+                }
+            }
+        } else {
+            self.agc_handle = None;
+        }
+        self.agc_state.stop();
+    }
+
+    fn toggle_agc(&mut self) {
+        if self.agc_state.active {
+            self.disable_agc(true);
+            let txt = if self.cfg.language == AppLang::En {
+                "Auto-Leveler (dB): OFF"
+            } else {
+                "Авто dB: ВЫКЛ"
+            };
+            self.show_osd(txt);
+        } else {
+            self.enable_agc();
+        }
+        if unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
+            unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
+        }
+    }
+
+    fn reattach_agc_if_active(&mut self) {
+        if !self.agc_state.active {
+            return;
+        }
+        let cur_def = self.devices.iter().find(|d| d.is_default).map(|d| d.id.as_str());
+        if cur_def == Some(self.agc_state.device_id.as_str()) {
+            return;
+        }
+        if let Some(old_h) = self.agc_handle.take() {
+            let _ = old_h.set_vol_db(self.agc_state.base_db);
+        }
+        let params = AgcParams::from_config(&self.cfg);
+        match AgcHandle::open_default() {
+            Ok(h) => {
+                if let Ok((db, scalar, _)) = h.get_vol_db_scalar_mute() {
+                    self.agc_state.start(h.device_id.clone(), db, scalar, params.target_db);
+                    self.agc_handle = Some(h);
+                } else {
+                    self.disable_agc(false);
+                }
+            }
+            Err(e) => {
+                crate::config::append_log(&format!("[ERROR] AGC reattach failed: 0x{e:08X}"));
+                self.disable_agc(false);
+            }
+        }
+    }
+
+    fn resync_agc_baseline(&mut self) {
+        if !self.agc_state.active {
+            return;
+        }
+        if let Some(ref h) = self.agc_handle {
+            if let Ok((db, scalar, _)) = h.get_vol_db_scalar_mute() {
+                let params = AgcParams::from_config(&self.cfg);
+                self.agc_state.start(h.device_id.clone(), db, scalar, params.target_db);
+            }
+        }
+    }
+
+    fn tick_agc(&mut self) {
+        if !self.agc_state.active {
+            return;
+        }
+        if matches!(self.drag, Some((DragTarget::Master, _)))
+            && self.selected_dev_id.as_deref() == Some(self.agc_state.device_id.as_str())
+        {
+            return;
+        }
+        let params = AgcParams::from_config(&self.cfg);
+        let (min_db, max_db, peak, cur_scalar, cur_db, cur_muted) = {
+            let Some(ref h) = self.agc_handle else {
+                self.disable_agc(false);
+                return;
+            };
+            let Ok(pk) = h.get_peak() else {
+                return;
+            };
+            let Ok((db, sc, muted)) = h.get_vol_db_scalar_mute() else {
+                return;
+            };
+            (h.min_db, h.max_db, pk, sc, db, muted)
+        };
+        if cur_muted {
+            return;
+        }
+        if AgcState::detect_external_override(cur_scalar, self.agc_state.last_applied_scalar) {
+            self.agc_state.base_db = cur_db;
+            self.agc_state.base_scalar = cur_scalar;
+            self.agc_state.last_applied_scalar = cur_scalar;
+            self.agc_state.gain_db = 0.0;
+            self.agc_state.silence_ms = 0.0;
+        }
+        if self.agc_state.base_scalar <= 0.001 {
+            return;
+        }
+        let gain_db = self.agc_state.step(peak, 40.0, &params);
+        let target_db = AgcState::compute_target_db(self.agc_state.base_db, gain_db, min_db, max_db);
+        let mut applied_scalar = cur_scalar;
+        if let Some(ref h) = self.agc_handle {
+            if h.set_vol_db(target_db).is_ok() {
+                let mut sc_after = h
+                    .get_vol_db_scalar_mute()
+                    .map(|(_, s, _)| s)
+                    .unwrap_or(cur_scalar);
+                if self.cfg.volume_limit_enabled {
+                    let ceiling = (self.cfg.volume_limit.clamp(10, 100) as f32) / 100.0;
+                    if sc_after > ceiling {
+                        let _ = h.set_vol_scalar(ceiling);
+                        sc_after = ceiling;
+                    }
+                }
+                if self.agc_state.base_scalar > 0.02 && sc_after < 0.02 {
+                    let _ = h.set_vol_scalar(0.02);
+                    sc_after = 0.02;
+                }
+                applied_scalar = sc_after;
+            }
+        }
+        if (applied_scalar - cur_scalar).abs() > 0.001 {
+            self.last_self_osd_tick = unsafe { GetTickCount64() };
+        }
+        self.agc_state.last_applied_scalar = applied_scalar;
+        if self.selected_dev_id.as_deref() == Some(self.agc_state.device_id.as_str()) {
+            let new_vol = (applied_scalar * 100.0).round() as u32;
+            if new_vol != self.master_vol {
+                self.master_vol = new_vol;
+                self.update_tray_icon(false);
+            }
+        }
+        if unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
+            let now = unsafe { GetTickCount64() };
+            if now.saturating_sub(self.last_agc_repaint_tick) >= 120 {
+                self.last_agc_repaint_tick = now;
+                unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
             }
         }
     }
@@ -1340,24 +1739,48 @@ impl AppState {
         icon
     }
 
-    fn get_tray_icon_handle(&mut self) -> (*mut c_void, u16) {
+    fn get_tray_icon_handle(&mut self) -> (*mut c_void, String, String, u16) {
         if self.devices.is_empty() && !self.icons[5].is_null() {
-            return (self.icons[5], 0xE74F);
+            return (self.icons[5], String::new(), String::new(), 0xE74F);
         }
-        if self.cfg.display_device_icon_at_tray && !self.master_muted {
-            let glyph = self
-                .devices
-                .iter()
-                .find(|d| d.is_default)
-                .map(|d| d.glyph)
-                .unwrap_or(0xE7F5);
-            let h = *self.dev_icon_cache.entry(glyph).or_insert_with(|| make_mdl2_glyph_icon(glyph, self.light_taskbar));
-            if !h.is_null() {
-                return (h, glyph);
+        let def_info = self
+            .devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| (d.id.clone(), d.icon_path.clone(), d.form_factor, d.glyph));
+        let (def_id, def_icon_path, def_ff, def_glyph) =
+            def_info.unwrap_or_else(|| (String::new(), String::new(), 1, 0xE7F5));
+        let spec = self.cfg.get_device_icon_spec(&def_id).to_string();
+        if self.cfg.display_device_icon_at_tray {
+            let sm_sz = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) };
+            let want_key = (def_id.clone(), spec.clone(), self.master_muted, sm_sz);
+            if let Some((ref cached_key, cached_h)) = self.tray_dev_icon {
+                if *cached_key == want_key && !cached_h.is_null() {
+                    return (cached_h, def_id, spec, def_glyph);
+                }
+            }
+            if let Some((_, old_h)) = self.tray_dev_icon.take() {
+                if !old_h.is_null() {
+                    unsafe { DestroyIcon(old_h) };
+                }
+            }
+            let base = icons::load_device_hicon(&spec, &def_icon_path, def_ff, sm_sz);
+            if !base.is_null() {
+                let final_h = if self.master_muted {
+                    let ov = icons::make_muted_overlay_icon(base, sm_sz);
+                    unsafe { DestroyIcon(base) };
+                    ov
+                } else {
+                    base
+                };
+                if !final_h.is_null() {
+                    self.tray_dev_icon = Some((want_key, final_h));
+                    return (final_h, def_id, spec, def_glyph);
+                }
             }
         }
         let idx = icon_index_for_volume(self.master_muted, self.master_vol);
-        (self.icons[idx], VOLUME_GLYPHS[idx])
+        (self.icons[idx], def_id, spec, VOLUME_GLYPHS[idx])
     }
 
     fn refresh_audio(&mut self, rebuild_drag_cache: bool) {
@@ -1380,6 +1803,7 @@ impl AppState {
         if rebuild_drag_cache {
             self.drag_cache = DragCache::build(dev_ref);
         }
+        self.reattach_agc_if_active();
         self.update_tray_icon(false);
     }
 
@@ -1390,21 +1814,20 @@ impl AppState {
             .find(|d| d.is_default)
             .map(|d| d.name.as_str())
             .unwrap_or("Audio");
-        let tip = if self.master_muted {
-            if self.cfg.language == AppLang::En {
-                format!("volumey-rs: Muted | {def_name}")
-            } else {
-                format!("volumey-rs: Без звука | {def_name}")
-            }
-        } else {
-            format!("volumey-rs: {}% | {def_name}", self.master_vol)
-        };
+        let tip = format_tray_tooltip(def_name, self.master_vol, self.master_muted, self.cfg.language);
         let mut sz_tip = [0u16; 128];
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             sz_tip[i] = ch;
         }
-        let (icon, glyph) = self.get_tray_icon_handle();
-        let next_key = (glyph, self.master_muted, self.light_taskbar);
+        let (icon, def_id, spec, glyph) = self.get_tray_icon_handle();
+        let next_key = (
+            def_id,
+            spec,
+            self.cfg.display_device_icon_at_tray,
+            self.master_muted,
+            self.light_taskbar,
+            glyph,
+        );
         if !force_add && self.last_icon_key == next_key && self.last_tray_tip == tip {
             return;
         }
@@ -1425,7 +1848,7 @@ impl AppState {
     }
 
     fn unregister_hotkeys(&self) {
-        for id in HK_CYCLE_DEVICES..=HK_FG_MUTE {
+        for id in HK_CYCLE_DEVICES..=HK_AGC_TOGGLE {
             unsafe { UnregisterHotKey(self.tray_hwnd, id) };
         }
         for i in 0..self.cfg.app_hotkeys.len() {
@@ -1475,6 +1898,7 @@ impl AppState {
             (HK_FG_UP, "fg_volume_up".to_string(), self.cfg.fg_volume_up_hotkey.clone()),
             (HK_FG_DOWN, "fg_volume_down".to_string(), self.cfg.fg_volume_down_hotkey.clone()),
             (HK_FG_MUTE, "fg_volume_mute".to_string(), self.cfg.fg_volume_mute_hotkey.clone()),
+            (HK_AGC_TOGGLE, "agc_toggle".to_string(), self.cfg.agc_toggle_hotkey.clone()),
         ];
         for (id, label, raw) in globals {
             self.register_one_hk(id, &label, &raw);
@@ -1569,10 +1993,15 @@ impl AppState {
 
     fn popup_layout_dims(&self) -> (i32, i32) {
         let s = self.dpi_scale(self.popup_hwnd);
-        let w = ((self.cfg.window_width.clamp(340, 560) as f32) * s).round() as i32;
+        let w = ((self.cfg.window_width.clamp(340, 900) as f32) * s).round() as i32;
         let dev_rows = ((self.devices.len() + 1) / 2).clamp(1, 5) as i32;
         let sess_rows = self.sessions.len().clamp(1, 6) as i32;
-        let logical_h = 48 + dev_rows * 40 + 72 + sess_rows * 54 + 22;
+        let auto_logical_h = 48 + (dev_rows * 40 + 4) + 72 + (sess_rows * 54 - 6).max(48) + 22;
+        let logical_h = self
+            .cfg
+            .window_height
+            .map(|vh| vh.clamp(240, 900))
+            .unwrap_or(auto_logical_h);
         let wa = monitor_work_area(self.cfg.selected_screen_index);
         let max_h = (wa.bottom - wa.top - 48).max(320);
         (w, ((logical_h as f32) * s).round().min(max_h as f32) as i32)
@@ -1646,6 +2075,17 @@ impl AppState {
                     self.show_osd(txt);
                 }
             }
+            CMD_TOGGLE_AGC => {
+                self.toggle_agc();
+            }
+            CMD_TOGGLE_TRAY_DEV_ICON => {
+                self.cfg.display_device_icon_at_tray = !self.cfg.display_device_icon_at_tray;
+                if let Err(e) = save_config(&ini_path_next_to_exe(), &self.cfg) {
+                    crate::config::append_log(&format!("[ERROR] save_config tray icon toggle: {e}"));
+                }
+                self.clear_dev_icon_cache();
+                self.update_tray_icon(false);
+            }
             CMD_EDIT_INI => {
                 let p = ini_path_next_to_exe();
                 unsafe {
@@ -1704,6 +2144,7 @@ impl AppState {
             HK_VOL_UP => {
                 if let Ok((v, _)) = audio::step_master_volume(None, step, &self.cfg) {
                     self.master_vol = v;
+                    self.resync_agc_baseline();
                     self.update_tray_icon(false);
                     let lbl = if self.cfg.language == AppLang::En { "Volume" } else { "Громкость" };
                     self.show_osd(&format!("{lbl}: {v}%"));
@@ -1712,10 +2153,14 @@ impl AppState {
             HK_VOL_DOWN => {
                 if let Ok((v, _)) = audio::step_master_volume(None, -step, &self.cfg) {
                     self.master_vol = v;
+                    self.resync_agc_baseline();
                     self.update_tray_icon(false);
                     let lbl = if self.cfg.language == AppLang::En { "Volume" } else { "Громкость" };
                     self.show_osd(&format!("{lbl}: {v}%"));
                 }
+            }
+            HK_AGC_TOGGLE => {
+                self.toggle_agc();
             }
             HK_MUTE => {
                 if let Ok(m) = audio::toggle_master_mute(None) {
@@ -1840,6 +2285,9 @@ impl AppState {
                                     self.master_vol = v;
                                     self.update_tray_icon(false);
                                 }
+                                if self.agc_state.active && self.agc_state.device_id == h.target_key {
+                                    self.resync_agc_baseline();
+                                }
                             }
                         }
                         _ => {
@@ -1848,6 +2296,9 @@ impl AppState {
                                 if self.selected_dev_id.as_deref() == Some(&h.target_key) {
                                     self.master_vol = v;
                                     self.update_tray_icon(false);
+                                }
+                                if self.agc_state.active && self.agc_state.device_id == h.target_key {
+                                    self.resync_agc_baseline();
                                 }
                             }
                         }
@@ -1883,7 +2334,31 @@ impl AppState {
             let sy = self.scroll_y;
             let hi = self.hover_idx;
             let pi = self.pressed_idx;
-            let mut icon_fn = |p: &str| self.load_app_icon(p);
+            let agc_on = self.agc_state.active;
+            let agc_gdb = self.agc_state.gain_db;
+            let dev_ico_sz = ((18.0 * s).round() as i32).max(16);
+            // Warm both icon caches before rendering so closures only borrow maps immutably (no E0524).
+            for s_item in &sess_snap {
+                let _ = self.load_app_icon(&s_item.exe_path);
+            }
+            for d_item in &dev_snap {
+                let _ = self.load_popup_dev_icon(d_item, dev_ico_sz);
+            }
+            let app_icons_ref = &self.app_icons;
+            let dev_icons_ref = &self.popup_dev_icons;
+            let cfg_ref = &self.cfg;
+            let mut icon_fn = |p: &str| {
+                if p.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    app_icons_ref.get(p).copied().unwrap_or(ptr::null_mut())
+                }
+            };
+            let mut dev_icon_fn = |d: &AudioDevice| {
+                let spec = cfg_ref.get_device_icon_spec(&d.id);
+                let key = (d.id.clone(), spec.to_string(), d.icon_path.clone(), dev_ico_sz);
+                dev_icons_ref.get(&key).copied().unwrap_or(ptr::null_mut())
+            };
             let (hits, max_scroll, clip_rc) = render_popup_surface(
                 mem_dc,
                 w,
@@ -1900,10 +2375,14 @@ impl AppState {
                 hi,
                 pi,
                 &hk_fail_snap,
+                agc_on,
+                agc_gdb,
                 &mut icon_fn,
+                &mut dev_icon_fn,
             );
             self.hits = hits;
             self.max_scroll = max_scroll;
+            self.scroll_y = self.scroll_y.min(max_scroll);
             self.sessions_clip_rc = clip_rc;
 
             BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -1964,6 +2443,45 @@ impl AppState {
             let _ = y;
             return;
         }
+        if let DragTarget::WindowResize {
+            edge,
+            start_cursor,
+            start_rect,
+        } = target
+        {
+            let mut pt = Point::default();
+            unsafe { GetCursorPos(&mut pt) };
+            let dx = pt.x - start_cursor.x;
+            let dy = pt.y - start_cursor.y;
+            let s = self.dpi_scale(self.popup_hwnd).max(0.5);
+            let sc = |v: i32| ((v as f32) * s).round() as i32;
+            let wa = monitor_work_area_for_cursor()
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| monitor_work_area(self.cfg.selected_screen_index));
+            let wa_w = (wa.right - wa.left).max(sc(360));
+            let wa_h = (wa.bottom - wa.top).max(sc(320));
+            let min_w = sc(340);
+            let max_w = sc(900).min(wa_w);
+            let min_h = sc(240);
+            let max_h = (wa_h - sc(24)).max(sc(320));
+            let nr = compute_resized_rect(start_rect, edge, dx, dy, min_w, max_w, min_h, max_h);
+            let nw = (nr.right - nr.left).max(min_w);
+            let nh = (nr.bottom - nr.top).max(min_h);
+            let z = if self.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe {
+                SetWindowPos(self.popup_hwnd, z as *mut c_void, nr.left, nr.top, nw, nh, SWP_NOACTIVATE);
+                InvalidateRect(self.popup_hwnd, ptr::null(), 0);
+            }
+            self.cfg.window_width = ((nw as f32) / s).round().clamp(340.0, 900.0) as i32;
+            if edge & (RESIZE_TOP | RESIZE_BOTTOM) != 0 {
+                self.cfg.window_height = Some(((nh as f32) / s).round().clamp(240.0, 900.0) as i32);
+            }
+            if self.cfg.remember_last_position {
+                self.cfg.window_left = Some(nr.left);
+                self.cfg.window_top = Some(nr.top);
+            }
+            return;
+        }
         let w = (trc.right - trc.left).max(1) as f32;
         let pct = (((x - trc.left) as f32) / w).clamp(0.0, 1.0);
         let raw_vol = (pct * 100.0).round() as u32;
@@ -1992,7 +2510,7 @@ impl AppState {
                     }
                 }
             }
-            DragTarget::WindowMove(_, _) => {}
+            DragTarget::WindowMove(_, _) | DragTarget::WindowResize { .. } => {}
         }
         unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
     }
@@ -2036,6 +2554,10 @@ unsafe fn show_menu_from_state() {
         AppendMenuW(menu, MF_STRING, CMD_CYCLE_DEV, wide(t("Переключить устройство", "Cycle audio device")).as_ptr());
         let mf = MF_STRING | if st.master_muted { MF_CHECKED } else { 0 };
         AppendMenuW(menu, mf, CMD_MUTE, wide(t("Выключить звук", "Mute")).as_ptr());
+        let af = MF_STRING | if st.agc_state.active { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, af, CMD_TOGGLE_AGC, wide(t("Выравнивание громкости (дБ)", "Auto-Leveler (dB)")).as_ptr());
+        let dif = MF_STRING | if st.cfg.display_device_icon_at_tray { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, dif, CMD_TOGGLE_TRAY_DEV_ICON, wide(t("Значок устройства в трее", "Device icon in tray")).as_ptr());
         if !st.hotkey_failures.is_empty() {
             AppendMenuW(
                 menu,
@@ -2202,7 +2724,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             let new_dark = effective_is_dark(st.cfg.theme_mode);
             if new_lt != st.light_taskbar {
                 st.light_taskbar = new_lt;
-                st.last_icon_key = (0, false, !new_lt);
+                st.last_icon_key = (String::new(), String::new(), false, false, !new_lt, 0);
                 st.last_tray_tip.clear();
                 destroy_volume_icons(&mut st.icons);
                 st.icons = build_volume_icons(new_lt);
@@ -2288,12 +2810,16 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             if w == TIMER_SMOKE_EXIT {
                 KillTimer(hwnd, TIMER_SMOKE_EXIT);
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else if w == TIMER_AGC {
+                let st = &mut *STATE;
+                st.tick_agc();
             } else if w == TIMER_TRAY_SYNC {
                 // Refresh device list so tooltip stays accurate on external Windows device switch.
                 if let Ok(devs) = audio::list_playback_devices() {
                     let st = &mut *STATE;
                     let def_opt = devs.iter().find(|d| d.is_default).cloned();
                     st.devices = devs;
+                    st.reattach_agc_if_active();
                     if let Some(def) = def_opt {
                         let vol_changed = match st.last_synced_vol_state.as_ref() {
                             Some((prev_id, prev_v, prev_m)) => {
@@ -2307,24 +2833,18 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                             st.master_vol = def.volume;
                             st.master_muted = def.muted;
                             st.update_tray_icon(false);
-                        } else if st.drag.is_none() {
+                        } else if st.drag.is_none() && !st.agc_state.active {
                             st.refresh_audio(false);
                             InvalidateRect(st.popup_hwnd, ptr::null(), 0);
                         }
+                        let agc_owns_def = st.agc_state.active && st.agc_state.device_id == def.id;
                         if st.cfg.osd_react_all
+                            && !agc_owns_def
                             && prev_exists
                             && vol_changed
                             && GetTickCount64().saturating_sub(st.last_self_osd_tick) >= 1800
                         {
-                            let txt = if def.muted {
-                                if st.cfg.language == AppLang::En {
-                                    format!("{}: Muted", def.name)
-                                } else {
-                                    format!("{}: Без звука", def.name)
-                                }
-                            } else {
-                                format!("{}: {}%", def.name, def.volume)
-                            };
+                            let txt = format_tray_tooltip(&def.name, def.volume, def.muted, st.cfg.language);
                             st.show_osd_from(&txt, false);
                         }
                     }
@@ -2337,6 +2857,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             settings_ui::close_settings_if_open();
             let (popup_hwnd, osd_hwnd) = {
                 let st = &mut *STATE;
+                st.disable_agc(true);
                 st.unregister_hotkeys();
                 (st.popup_hwnd, st.osd_hwnd)
             };
@@ -2392,12 +2913,23 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
         }
         WM_CAPTURECHANGED => {
             let st = &mut *STATE;
-            if let Some((DragTarget::WindowMove(_, _), _)) = st.drag {
-                if st.cfg.remember_last_position {
-                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                        crate::config::append_log(&format!("[ERROR] save_config on capture changed: {e}"));
+            match st.drag {
+                Some((DragTarget::WindowMove(_, _), _)) => {
+                    if st.cfg.remember_last_position {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config on capture changed: {e}"));
+                        }
                     }
                 }
+                Some((DragTarget::WindowResize { .. }, _)) => {
+                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                        crate::config::append_log(&format!("[ERROR] save_config on resize capture changed: {e}"));
+                    }
+                }
+                Some((DragTarget::Master, _)) => {
+                    st.resync_agc_baseline();
+                }
+                _ => {}
             }
             st.drag = None;
             st.pressed_idx = None;
@@ -2410,10 +2942,23 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                 let mut pt = Point::default();
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                let cid = if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                let mut cr = Rect::default();
+                GetClientRect(hwnd, &mut cr);
+                let s = st.dpi_scale(hwnd);
+                let border = ((6.0 * s).round() as i32).max(6);
+                let edge = detect_resize_edge(pt.x, pt.y, cr.right - cr.left, cr.bottom - cr.top, border);
+                let cid = if edge != 0 {
+                    match edge {
+                        e if e == (RESIZE_LEFT | RESIZE_TOP) || e == (RESIZE_RIGHT | RESIZE_BOTTOM) => IDC_SIZENWSE,
+                        e if e == (RESIZE_RIGHT | RESIZE_TOP) || e == (RESIZE_LEFT | RESIZE_BOTTOM) => IDC_SIZENESW,
+                        e if (e & (RESIZE_LEFT | RESIZE_RIGHT)) != 0 => IDC_SIZEWE,
+                        _ => IDC_SIZENS,
+                    }
+                } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
                     match hit.kind {
                         HitKind::HeaderDrag => IDC_SIZEALL,
-                        HitKind::HeaderSettings
+                        HitKind::HeaderAgc
+                        | HitKind::HeaderSettings
                         | HitKind::DevicePill(_)
                         | HitKind::MasterMute
                         | HitKind::MasterSlider
@@ -2450,68 +2995,93 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             let mut need_capture = false;
             {
                 let st = &mut *STATE;
-                let mut hit_idx = None;
-                for (i, hit) in st.hits.iter().enumerate() {
-                    if in_rect(hit.rc, x, y) {
-                        hit_idx = Some(i);
-                        break;
+                let mut cr = Rect::default();
+                GetClientRect(hwnd, &mut cr);
+                let s = st.dpi_scale(hwnd);
+                let border = ((6.0 * s).round() as i32).max(6);
+                let edge = detect_resize_edge(x, y, cr.right - cr.left, cr.bottom - cr.top, border);
+                if edge != 0 {
+                    let mut wr = Rect::default();
+                    GetWindowRect(hwnd, &mut wr);
+                    let mut pt = Point::default();
+                    GetCursorPos(&mut pt);
+                    st.drag = Some((
+                        DragTarget::WindowResize {
+                            edge,
+                            start_cursor: pt,
+                            start_rect: wr,
+                        },
+                        wr,
+                    ));
+                    need_capture = true;
+                } else {
+                    let mut hit_idx = None;
+                    for (i, hit) in st.hits.iter().enumerate() {
+                        if in_rect(hit.rc, x, y) {
+                            hit_idx = Some(i);
+                            break;
+                        }
                     }
-                }
-                if let Some(i) = hit_idx {
-                    st.pressed_idx = Some(i);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    match st.hits[i].kind.clone() {
-                        HitKind::HeaderSettings => {
-                            st.drag = None;
-                            st.drag_cache = DragCache::empty();
-                            open_settings_cfg = Some(st.cfg.clone());
-                        }
-                        HitKind::HeaderDrag => {
-                            let mut wr = Rect::default();
-                            GetWindowRect(hwnd, &mut wr);
-                            let mut pt = Point::default();
-                            GetCursorPos(&mut pt);
-                            st.drag = Some((DragTarget::WindowMove(pt.x - wr.left, pt.y - wr.top), wr));
-                            need_capture = true;
-                        }
-                        HitKind::DevicePill(id) => {
-                            st.selected_dev_id = Some(id.clone());
-                            if st.cfg.auto_switch_on_device_select {
+                    if let Some(i) = hit_idx {
+                        st.pressed_idx = Some(i);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        match st.hits[i].kind.clone() {
+                            HitKind::HeaderAgc => {
+                                st.toggle_agc();
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                            HitKind::HeaderSettings => {
+                                st.drag = None;
+                                st.drag_cache = DragCache::empty();
+                                open_settings_cfg = Some(st.cfg.clone());
+                            }
+                            HitKind::HeaderDrag => {
+                                let mut wr = Rect::default();
+                                GetWindowRect(hwnd, &mut wr);
+                                let mut pt = Point::default();
+                                GetCursorPos(&mut pt);
+                                st.drag = Some((DragTarget::WindowMove(pt.x - wr.left, pt.y - wr.top), wr));
+                                need_capture = true;
+                            }
+                            HitKind::DevicePill(id) => {
+                                st.selected_dev_id = Some(id.clone());
+                                if st.cfg.auto_switch_on_device_select {
+                                    st.last_self_osd_tick = GetTickCount64();
+                                    if let Err(e) = audio::set_default_device(&id) {
+                                        crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
+                                    }
+                                }
+                                st.refresh_audio(true);
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                            HitKind::MasterMute => {
                                 st.last_self_osd_tick = GetTickCount64();
-                                if let Err(e) = audio::set_default_device(&id) {
-                                    crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
+                                if let Ok(m) = audio::toggle_master_mute(st.selected_dev_id.as_deref()) {
+                                    st.master_muted = m;
+                                    st.update_tray_icon(false);
+                                    InvalidateRect(hwnd, ptr::null(), 0);
                                 }
                             }
-                            st.refresh_audio(true);
-                            InvalidateRect(hwnd, ptr::null(), 0);
-                        }
-                        HitKind::MasterMute => {
-                            st.last_self_osd_tick = GetTickCount64();
-                            if let Ok(m) = audio::toggle_master_mute(st.selected_dev_id.as_deref()) {
-                                st.master_muted = m;
-                                st.update_tray_icon(false);
-                                InvalidateRect(hwnd, ptr::null(), 0);
+                            HitKind::MasterSlider => {
+                                let trc = st.hits[i].rc;
+                                st.drag = Some((DragTarget::Master, trc));
+                                need_capture = true;
+                                st.apply_drag_at(x, y);
                             }
-                        }
-                        HitKind::MasterSlider => {
-                            let trc = st.hits[i].rc;
-                            st.drag = Some((DragTarget::Master, trc));
-                            need_capture = true;
-                            st.apply_drag_at(x, y);
-                        }
-                        HitKind::SessionMute(key) => {
-                            if let Ok(m) = audio::toggle_session_mute(st.selected_dev_id.as_deref(), &key) {
-                                if let Some(s) = st.sessions.iter_mut().find(|s| s.key == key) {
-                                    s.muted = m;
+                            HitKind::SessionMute(key) => {
+                                if let Ok(m) = audio::toggle_session_mute(st.selected_dev_id.as_deref(), &key) {
+                                    if let Some(s) = st.sessions.iter_mut().find(|s| s.key == key) {
+                                        s.muted = m;
+                                    }
+                                    InvalidateRect(hwnd, ptr::null(), 0);
                                 }
-                                InvalidateRect(hwnd, ptr::null(), 0);
                             }
-                        }
-                        HitKind::SessionSlider(key) => {
-                            let trc = st.hits[i].rc;
-                            st.drag = Some((DragTarget::Session(key), trc));
-                            need_capture = true;
-                            st.apply_drag_at(x, y);
+                            HitKind::SessionSlider(key) => {
+                                let trc = st.hits[i].rc;
+                                st.drag = Some((DragTarget::Session(key), trc));
+                                need_capture = true;
+                                st.apply_drag_at(x, y);
+                            }
                         }
                     }
                 }
@@ -2571,12 +3141,23 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
         WM_LBUTTONUP => {
             let need_release = {
                 let st = &mut *STATE;
-                if let Some((DragTarget::WindowMove(_, _), _)) = st.drag {
-                    if st.cfg.remember_last_position {
-                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                            crate::config::append_log(&format!("[ERROR] save_config on drag end: {e}"));
+                match st.drag {
+                    Some((DragTarget::WindowMove(_, _), _)) => {
+                        if st.cfg.remember_last_position {
+                            if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                                crate::config::append_log(&format!("[ERROR] save_config on drag end: {e}"));
+                            }
                         }
                     }
+                    Some((DragTarget::WindowResize { .. }, _)) => {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config on resize end: {e}"));
+                        }
+                    }
+                    Some((DragTarget::Master, _)) => {
+                        st.resync_agc_baseline();
+                    }
+                    _ => {}
                 }
                 let had = st.drag.is_some();
                 let had_prs = st.pressed_idx.is_some();
@@ -2615,6 +3196,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                                 let _ = audio::set_master_volume(st.selected_dev_id.as_deref(), next, &st.cfg);
                             }
                             st.master_vol = next;
+                            st.resync_agc_baseline();
                             st.update_tray_icon(false);
                             handled = true;
                             break;
@@ -2764,10 +3346,11 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             popup_hwnd,
             osd_hwnd,
             icons,
-            dev_icon_cache: HashMap::new(),
+            popup_dev_icons: HashMap::new(),
+            tray_dev_icon: None,
             light_taskbar: light_tb,
             dark_popup,
-            last_icon_key: (0, false, !light_tb),
+            last_icon_key: (String::new(), String::new(), false, false, !light_tb, 0),
             last_tray_tip: String::new(),
             taskbar_created_msg: tb_msg,
             devices: Vec::new(),
@@ -2775,6 +3358,9 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             selected_dev_id: None,
             master_vol: 0,
             master_muted: false,
+            agc_state: AgcState::default(),
+            agc_handle: None,
+            last_agc_repaint_tick: 0,
             hits: Vec::new(),
             hover_idx: None,
             pressed_idx: None,
@@ -2867,5 +3453,43 @@ mod tests {
         assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 30, y: 1020 })), (12, 728));
         assert_eq!(compute_popup_pos(wa, 400, 300, Some(Point { x: 30, y: 20 })), (12, 12));
         assert_eq!(compute_popup_pos(wa, 400, 300, None), (1508, 728));
+    }
+
+    #[test]
+    fn tray_tooltip_has_no_app_name_prefix() {
+        let ru = format_tray_tooltip("Динамики (HD Audio)", 22, false, AppLang::Ru);
+        assert_eq!(ru, "Динамики (HD Audio): 22%");
+        assert!(!ru.contains("volumey-rs"));
+        let ru_m = format_tray_tooltip("Динамики (HD Audio)", 22, true, AppLang::Ru);
+        assert_eq!(ru_m, "Динамики (HD Audio): Без звука");
+        let en_m = format_tray_tooltip("Speakers (HD Audio)", 50, true, AppLang::En);
+        assert_eq!(en_m, "Speakers (HD Audio): Muted");
+        assert_eq!(format_agc_btn_label(false, 0.0, false), "Авто dB");
+        assert_eq!(format_agc_btn_label(true, 3.2, false), "Авто +3dB");
+        assert_eq!(format_agc_btn_label(true, -5.4, true), "Auto -5dB");
+        assert_eq!(format_agc_btn_label(true, -0.1, false), "Авто 0dB");
+    }
+
+    #[test]
+    fn resize_edge_detection_and_clamping() {
+        assert_eq!(detect_resize_edge(100, 100, 400, 350, 6), 0);
+        assert_eq!(detect_resize_edge(2, 100, 400, 350, 6), RESIZE_LEFT);
+        assert_eq!(detect_resize_edge(398, 100, 400, 350, 6), RESIZE_RIGHT);
+        assert_eq!(detect_resize_edge(100, 2, 400, 350, 6), RESIZE_TOP);
+        assert_eq!(detect_resize_edge(100, 348, 400, 350, 6), RESIZE_BOTTOM);
+        assert_eq!(detect_resize_edge(392, 342, 400, 350, 6), RESIZE_RIGHT | RESIZE_BOTTOM);
+        assert_eq!(detect_resize_edge(8, 8, 400, 350, 6), RESIZE_LEFT | RESIZE_TOP);
+        assert_eq!(detect_resize_edge(392, 8, 400, 350, 6), RESIZE_RIGHT | RESIZE_TOP);
+        assert_eq!(detect_resize_edge(8, 342, 400, 350, 6), RESIZE_LEFT | RESIZE_BOTTOM);
+
+        let start = Rect { left: 100, top: 100, right: 500, bottom: 450 };
+        let r_rb = compute_resized_rect(start, RESIZE_RIGHT | RESIZE_BOTTOM, 100, -200, 340, 900, 240, 900);
+        assert_eq!((r_rb.left, r_rb.top, r_rb.right, r_rb.bottom), (100, 100, 600, 340));
+
+        // Left/top drag keeps right/bottom anchored and respects min/max bounds.
+        let r_lt = compute_resized_rect(start, RESIZE_LEFT | RESIZE_TOP, 200, -1000, 340, 900, 240, 600);
+        assert_eq!((r_lt.right, r_lt.bottom), (500, 450));
+        assert_eq!(r_lt.right - r_lt.left, 340);
+        assert_eq!(r_lt.bottom - r_lt.top, 600);
     }
 }
