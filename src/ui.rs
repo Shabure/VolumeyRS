@@ -1807,6 +1807,10 @@ impl AppState {
         match AgcHandle::open_default() {
             Ok(h) => match h.get_vol_db_scalar_mute() {
                 Ok((base_db, base_scalar, _)) => {
+                    crate::config::append_log(&format!(
+                        "[AGC] enabled range=[{:.2}..{:.2}] base_db={:.2} base_scalar={:.3}",
+                        h.min_db, h.max_db, base_db, base_scalar
+                    ));
                     self.agc_state.start(h.device_id.clone(), base_db, base_scalar, params.target_db);
                     self.agc_handle = Some(h);
                     self.last_agc_repaint_tick = 0;
@@ -1970,7 +1974,15 @@ impl AppState {
         if (target_db - cur_db).abs() >= 0.08 {
             let mut applied_scalar = cur_scalar;
             if let Some(ref h) = self.agc_handle {
-                if h.set_vol_db(target_db).is_ok() {
+                let write_res = match h.set_vol_db(target_db) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        crate::config::append_log(&format!("[WARN] AGC set_vol_db({target_db:.2}) failed: 0x{e:08X}, using scalar fallback"));
+                        let fallback_sc = (self.agc_state.base_scalar * 10f32.powf(gain_db / 40.0)).clamp(0.02, 1.0);
+                        h.set_vol_scalar(fallback_sc)
+                    }
+                };
+                if write_res.is_ok() {
                     let mut sc_after = h
                         .get_vol_db_scalar_mute()
                         .map(|(_, s, _)| s)
@@ -2841,6 +2853,9 @@ impl AppState {
                     let _ = audio::set_master_volume(self.selected_dev_id.as_deref(), vol, &self.cfg);
                 }
                 self.master_vol = vol;
+                if self.agc_state.active {
+                    self.agc_state.base_scalar = (vol as f32) / 100.0;
+                }
                 self.update_tray_icon(false);
             }
             DragTarget::Session(key) => {

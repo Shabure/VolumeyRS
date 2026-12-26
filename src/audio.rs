@@ -489,12 +489,18 @@ impl AgcHandle {
             let mut min_db = -65.25f32;
             let mut max_db = 0.0f32;
             let mut inc_db = 0.0f32;
-            unsafe {
+            let hr_range = unsafe {
                 type FnRange = unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32, *mut f32) -> i32;
-                let get_range: FnRange = std::mem::transmute(ep.vtbl(16));
-                let _ = get_range(ep.0, &mut min_db, &mut max_db, &mut inc_db);
-            }
-            if !min_db.is_finite() || !max_db.is_finite() || max_db <= min_db {
+                // IAudioEndpointVolume::GetVolumeRange is vtable index 20 (16 is GetVolumeStepInfo).
+                let get_range: FnRange = std::mem::transmute(ep.vtbl(20));
+                get_range(ep.0, &mut min_db, &mut max_db, &mut inc_db)
+            };
+            if hr_range < 0
+                || !min_db.is_finite()
+                || !max_db.is_finite()
+                || (max_db - min_db) < 1.0
+                || min_db > -1.0
+            {
                 min_db = -65.25;
                 max_db = 0.0;
             }
@@ -1969,5 +1975,21 @@ mod tests {
         assert_eq!(s1, vec!["Antigravity", "Firefox", "Системные звуки"]);
         assert_eq!(s2, s1);
         assert_eq!(s3, s1);
+    }
+
+    #[test]
+    fn agc_handle_reads_valid_db_range_and_applies_vol_ok() {
+        init_com().expect("COM init");
+        let Ok(h) = AgcHandle::open_default() else {
+            return; // No active audio device (e.g., headless CI)
+        };
+        assert!(h.min_db <= -10.0, "unexpected min_db={}", h.min_db);
+        assert!(h.max_db >= -1.0 && h.max_db <= 24.0, "unexpected max_db={}", h.max_db);
+        assert!((h.max_db - h.min_db) >= 10.0, "range too small: {}..{}", h.min_db, h.max_db);
+        let (db, sc, muted) = h.get_vol_db_scalar_mute().expect("get_vol_db_scalar_mute");
+        assert!(db >= h.min_db - 0.1 && db <= h.max_db + 0.1, "db={db} outside {}..{}", h.min_db, h.max_db);
+        assert!((0.0..=1.0).contains(&sc), "scalar={sc} out of range");
+        println!("[COM OK] range=[{:.2}..{:.2}] dB cur_db={:.2} scalar={:.3} muted={muted}", h.min_db, h.max_db, db, sc);
+        h.set_vol_db(db).expect("SetMasterVolumeLevel must return S_OK");
     }
 }
