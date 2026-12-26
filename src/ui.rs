@@ -710,12 +710,21 @@ fn destroy_volume_icons(icons: &mut [*mut c_void; 6]) {
 enum DragTarget {
     Master,
     Session(String),
+    AgcTarget,
     WindowMove(i32, i32), // cursor offset inside window
     WindowResize {
         edge: u8,
         start_cursor: Point,
         start_rect: Rect,
     },
+}
+
+pub fn db_to_meter_frac(db: f32) -> f32 {
+    ((db + 36.0) / 36.0).clamp(0.0, 1.0)
+}
+
+pub fn meter_frac_to_target_db(frac: f32) -> i32 {
+    ((-36.0 + frac.clamp(0.0, 1.0) * 36.0).round() as i32).clamp(-24, -6)
 }
 
 pub fn detect_resize_edge(x: i32, y: i32, w: i32, h: i32, border: i32) -> u8 {
@@ -784,6 +793,7 @@ pub fn compute_resized_rect(
 enum HitKind {
     HeaderAgc,
     AgcPreset(usize),
+    AgcTargetSlider,
     HeaderSettings,
     DevicePill(String),
     MasterMute,
@@ -1324,24 +1334,29 @@ fn render_popup_surface(
                 g.stroke_round_rect(arc.left as f32 + 0.5, arc.top as f32 + 0.5, (inner_w - 1) as f32, (ah - 1) as f32, sc(8) as f32, 1.0, pal.accent.argb(140));
             }
             let status_txt = format_agc_status(agc.muted, agc.peak_db, agc.gate_db, agc.gain_db, is_en);
+            let left_hdr = if is_en {
+                format!("{status_txt} | base {}%", agc.base_vol)
+            } else {
+                format!("{status_txt} | база {}%", agc.base_vol)
+            };
             SelectObject(hdc, f_body);
             draw_text_line(
                 hdc,
-                &status_txt,
-                Rect { left: arc.left + sc(12), top: arc.top + sc(6), right: arc.right - sc(98), bottom: arc.top + sc(28) },
+                &left_hdr,
+                Rect { left: arc.left + sc(12), top: arc.top + sc(6), right: arc.right - sc(114), bottom: arc.top + sc(28) },
                 pal.text.colorref(),
                 DT_LEFT | DT_END_ELLIPSIS,
             );
-            let base_txt = if is_en {
-                format!("Base: {}%", agc.base_vol)
+            let target_txt = if is_en {
+                format!("Target: {} dB", agc.target_db.round() as i32)
             } else {
-                format!("База: {}%", agc.base_vol)
+                format!("Порог: {} дБ", agc.target_db.round() as i32)
             };
             SelectObject(hdc, f_small);
             draw_text_line(
                 hdc,
-                &base_txt,
-                Rect { left: arc.right - sc(96), top: arc.top + sc(6), right: arc.right - sc(12), bottom: arc.top + sc(28) },
+                &target_txt,
+                Rect { left: arc.right - sc(112), top: arc.top + sc(6), right: arc.right - sc(12), bottom: arc.top + sc(28) },
                 pal.text_dim.colorref(),
                 DT_RIGHT,
             );
@@ -1392,18 +1407,27 @@ fn render_popup_surface(
                 );
             }
 
-            // Live input level meter (-48..0 dB) with vertical target tick.
-            let meter_x = (arc.left + sc(12) + 3 * p_w + 2 * p_gap + sc(12)) as f32;
-            let meter_r = (arc.right - sc(12)) as f32;
-            let meter_w = (meter_r - meter_x).max(24.0);
-            let meter_h = sc(8) as f32;
-            let meter_y = (p_y + (p_h - sc(8)) / 2) as f32;
+            // Combined live input meter (-36..0 dB) and interactive target threshold slider (-24..-6 dB).
+            let meter_rc = Rect {
+                left: arc.left + sc(12) + 3 * p_w + 2 * p_gap + sc(12),
+                top: p_y,
+                right: arc.right - sc(12),
+                bottom: p_y + p_h,
+            };
+            let m_idx = hits.len();
+            hits.push(HitRect { rc: meter_rc, kind: HitKind::AgcTargetSlider });
+            let m_hov = hover_idx == Some(m_idx) || pressed_idx == Some(m_idx);
+            let meter_x = meter_rc.left as f32;
+            let meter_w = (meter_rc.right - meter_rc.left).max(24) as f32;
+            let meter_h = sc(6) as f32;
+            let meter_cy = ((meter_rc.top + meter_rc.bottom) as f32) * 0.5;
+            let meter_y = meter_cy - meter_h * 0.5;
             if let Some(ref g) = gp {
                 g.fill_round_rect(meter_x, meter_y, meter_w, meter_h, meter_h * 0.5, pal.track.argb(255));
                 let peak_norm = if agc.muted {
                     0.0
                 } else {
-                    ((agc.peak_db + 48.0) / 48.0).clamp(0.0, 1.0)
+                    db_to_meter_frac(agc.peak_db)
                 };
                 let fill_w = meter_w * peak_norm;
                 if fill_w > 1.0 {
@@ -1414,9 +1438,18 @@ fn render_popup_surface(
                     };
                     g.fill_round_rect(meter_x, meter_y, fill_w, meter_h, meter_h * 0.5, mcol);
                 }
-                let tnorm = ((agc.target_db + 48.0) / 48.0).clamp(0.0, 1.0);
-                let tx = meter_x + meter_w * tnorm;
-                g.stroke_line(tx, meter_y - 3.0 * s, tx, meter_y + meter_h + 3.0 * s, 2.0 * s, pal.text.argb(210));
+                let hx = meter_x + meter_w * db_to_meter_frac(agc.target_db);
+                let outer_r = if m_hov { 8.0 * s } else { 6.5 * s };
+                let inner_r = if m_hov { 4.2 * s } else { 3.2 * s };
+                g.fill_circle(hx, meter_cy, outer_r, pal.thumb_ring.argb(255));
+                g.stroke_circle(
+                    hx,
+                    meter_cy,
+                    outer_r,
+                    if m_hov { 1.4 } else { 1.0 },
+                    if m_hov { pal.accent.argb(220) } else { pal.border.argb(255) },
+                );
+                g.fill_circle(hx, meter_cy, inner_r, pal.accent.argb(255));
             }
             SelectObject(hdc, f_body);
             y += ah + sc(8);
@@ -1698,7 +1731,7 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
         };
         // Highlight bottom row ("Системные звуки") to QA right-border clipping, inline AGC strip, real icons, and active dot.
         let _ = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, Some(14), None, &[], &agc_disp, &fc, &mut null_icon, &mut dev_icon,
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, Some(15), None, &[], &agc_disp, &fc, &mut null_icon, &mut dev_icon,
         );
         fc.destroy();
         if !ico_spk.is_null() { DestroyIcon(ico_spk); }
@@ -2790,6 +2823,14 @@ impl AppState {
         }
         let w = (trc.right - trc.left).max(1) as f32;
         let pct = (((x - trc.left) as f32) / w).clamp(0.0, 1.0);
+        if matches!(target, DragTarget::AgcTarget) {
+            let next_db = meter_frac_to_target_db(pct);
+            if next_db != self.cfg.agc_target_db {
+                self.cfg.agc_target_db = next_db;
+                unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
+            }
+            return;
+        }
         let raw_vol = (pct * 100.0).round() as u32;
         let vol = crate::config::clamp_volume_with_limit(raw_vol, &self.cfg);
         match target {
@@ -2816,7 +2857,7 @@ impl AppState {
                     }
                 }
             }
-            DragTarget::WindowMove(_, _) | DragTarget::WindowResize { .. } => {}
+            DragTarget::AgcTarget | DragTarget::WindowMove(_, _) | DragTarget::WindowResize { .. } => {}
         }
         unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
     }
@@ -3307,6 +3348,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         crate::config::append_log(&format!("[ERROR] save_config on resize capture changed: {e}"));
                     }
                 }
+                Some((DragTarget::AgcTarget, _)) => {
+                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                        crate::config::append_log(&format!("[ERROR] save_config agc target capture: {e}"));
+                    }
+                }
                 Some((DragTarget::Master, _)) => {
                     st.resync_agc_baseline();
                 }
@@ -3340,6 +3386,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         HitKind::HeaderDrag => IDC_SIZEALL,
                         HitKind::HeaderAgc
                         | HitKind::AgcPreset(_)
+                        | HitKind::AgcTargetSlider
                         | HitKind::HeaderSettings
                         | HitKind::DevicePill(_)
                         | HitKind::MasterMute
@@ -3416,6 +3463,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                                     }
                                     InvalidateRect(hwnd, ptr::null(), 0);
                                 }
+                            }
+                            HitKind::AgcTargetSlider => {
+                                let trc = st.hits[i].rc;
+                                st.drag = Some((DragTarget::AgcTarget, trc));
+                                need_capture = true;
+                                st.apply_drag_at(x, y);
                             }
                             HitKind::HeaderSettings => {
                                 st.drag = None;
@@ -3548,6 +3601,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                             crate::config::append_log(&format!("[ERROR] save_config on resize end: {e}"));
                         }
                     }
+                    Some((DragTarget::AgcTarget, _)) => {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config agc target drag end: {e}"));
+                        }
+                    }
                     Some((DragTarget::Master, _)) => {
                         st.resync_agc_baseline();
                     }
@@ -3580,6 +3638,15 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             for hit in &st.hits {
                 if in_rect(hit.rc, pt.x, pt.y) {
                     match &hit.kind {
+                        HitKind::AgcTargetSlider => {
+                            let d = if delta > 0 { 1 } else { -1 };
+                            st.cfg.agc_target_db = (st.cfg.agc_target_db + d).clamp(-24, -6);
+                            if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                                crate::config::append_log(&format!("[ERROR] save_config agc wheel: {e}"));
+                            }
+                            handled = true;
+                            break;
+                        }
                         HitKind::MasterSlider => {
                             st.last_self_osd_tick = GetTickCount64();
                             let next = crate::config::clamp_volume_with_limit(
@@ -3911,5 +3978,21 @@ mod tests {
         assert_eq!((r_lt.right, r_lt.bottom), (500, 450));
         assert_eq!(r_lt.right - r_lt.left, 340);
         assert_eq!(r_lt.bottom - r_lt.top, 600);
+    }
+
+    #[test]
+    fn agc_meter_and_target_db_mapping() {
+        assert_eq!(db_to_meter_frac(-60.0), 0.0);
+        assert_eq!(db_to_meter_frac(-36.0), 0.0);
+        assert!((db_to_meter_frac(-18.0) - 0.5).abs() < 0.001);
+        assert_eq!(db_to_meter_frac(0.0), 1.0);
+        assert_eq!(db_to_meter_frac(6.0), 1.0);
+
+        assert_eq!(meter_frac_to_target_db(0.0), -24);
+        assert_eq!(meter_frac_to_target_db(0.25), -24);
+        assert_eq!(meter_frac_to_target_db(0.5), -18);
+        assert_eq!(meter_frac_to_target_db(1.0), -6);
+        assert_eq!(meter_frac_to_target_db(1.5), -6);
+        assert_eq!(meter_frac_to_target_db(db_to_meter_frac(-14.0)), -14);
     }
 }
