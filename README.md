@@ -2,7 +2,7 @@
 
 Lightweight native Rust port and alternative to **Volumey** - a fast Windows volume mixer, per-app volume control, audio device switcher, global hotkey manager, and OSD overlay built on pure Win32 API, WASAPI, IPolicyConfig, and GDI+ with zero external Rust crates.
 
-- Single portable executable: `~774 KB` (`792,576` bytes, no installer)
+- Single portable executable: `~775 KB` (`793,600` bytes, no installer)
 - Memory footprint: `~5-12 MB` RAM, `0 ms` idle CPU (event-driven WASAPI callbacks)
 - Dependencies: built-in Windows system DLLs only (no .NET, no WPF, no extra runtime)
 - Config: portable `volumey_rs.ini` next to the `.exe` (auto-fallback to `%APPDATA%\VolumeyRS\`)
@@ -14,16 +14,16 @@ Lightweight native Rust port and alternative to **Volumey** - a fast Windows vol
 Get the latest single-file release (no installer required):
 
 - Latest release page: https://github.com/Shabure/VolumeyRS/releases/latest
-- Direct download (`v1.3.1`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.1/volumey-rs.exe
+- Direct download (`v1.3.2`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.2/volumey-rs.exe
 
-SHA-256 (`v1.3.1`): `464ad58ca25242b1545aa64d5ea740b3d43540772c36583987be7ddf20bf9fad`
+SHA-256 (`v1.3.2`): `23ef564c781e0c72edb82b12669b4e6b6429a001998690b57844876f37539b0e`
 
 ## Comparison: Original Volumey vs volumey-rs
 
 | Feature | Original Volumey | volumey-rs |
 | --- | --- | --- |
 | Stack / runtime | C# / WPF / .NET | Pure Rust (Win32, WASAPI, GDI+) |
-| Distribution | Installer / multi-file app | Single portable `.exe` (`~774 KB`) |
+| Distribution | Installer / multi-file app | Single portable `.exe` (`~775 KB`) |
 | RAM usage | Higher (.NET / WPF runtime) | `~5-12 MB` |
 | External dependencies | .NET runtime / NuGet packages | Zero external crates, Windows DLLs only |
 | Config storage | App settings | Portable `volumey_rs.ini` + `%APPDATA%` fallback |
@@ -41,7 +41,7 @@ SHA-256 (`v1.3.1`): `464ad58ca25242b1545aa64d5ea740b3d43540772c36583987be7ddf20b
 - **Smart audio controls**: preserve channel balance, maximum volume limit (overshoot-guarded during AGC boost calibration), volume sync across apps/windows, mouse wheel scrolling on sliders.
 - **Global hotkeys**: open mixer, cycle output devices, toggle Auto-Leveler, master `+`/`-`/`Mute`, foreground app `+`/`-`/`Mute`, plus per-app and per-device hotkeys (activate, mute, volume `+`/`-`, backward-compatible with legacy 4-field `device_hotkey_N`).
 - **System tray integration**: clean tooltip (`Device Name: XX%`, localized empty-state when no devices), toggleable device icon in tray, middle-click and menu Mute consistently targeting the default playback device, dark/light tray icons, auto-recovery after Explorer restart (`TaskbarCreated`), quick links to Windows Sound Settings (`ms-settings:sound`) and Sound Control Panel (`mmsys.cpl,,0`).
-- **OSD & UI**: on-screen volume notifications (4 corners, margins, timeout, "Preview OSD" button), Auto/Light/Dark themes with WCAG-verified contrast even on bright Windows accents, RU/EN interface, Reset defaults button, horizontal scrolling text inputs up to 260 chars, Per-Monitor DPI scaling, hover/press visual feedback.
+- **OSD & UI**: on-screen volume notifications (4 corners, margins, timeout, "Preview OSD" button), **Apply** button in Settings (`v1.3.2`, PR #1) that saves and applies changes without closing the window with brief `"Applied"` visual feedback and live hotkey conflict banner refresh, Auto/Light/Dark themes with WCAG-verified contrast even on bright Windows accents, RU/EN interface, Reset defaults button, horizontal scrolling text inputs up to 260 chars, Per-Monitor DPI scaling, hover/press visual feedback.
 - **Multi-monitor aware**: automatically opens near the taskbar on the active cursor monitor across all 4 taskbar edges (bottom, top, left, right).
 - **Single-instance & first-run UX**: first launch creates `volumey_rs.ini` and opens the mixer immediately; launching the `.exe` again wakes up the running instance.
 
@@ -62,7 +62,7 @@ Output binary: `target\release\volumey-rs.exe`.
 
 **volumey-rs** - легкий **Volumey на Rust**, нативный **микшер громкости Windows** и **переключатель аудиоустройств** без установщика, .NET и сторонних зависимостей. Позволяет регулировать **громкость каждого приложения**, выравнивать громкость по **LUFS через WASAPI loopback**, переключать вывод звука по **горячим клавишам**, отображать OSD-уведомления и работать прямо из системного трея.
 
-- Размер бинарника: около 774 KB (`792,576` байт, один файл `volumey-rs.exe`)
+- Размер бинарника: около 775 KB (`793,600` байт, один файл `volumey-rs.exe`)
 - Потребление RAM/CPU: около 5-12 MB RAM, `0 мс` фонового CPU (event-driven WASAPI)
 - Зависимости: только встроенные системные DLL Windows (чистый Rust, без внешних крейтов)
 
@@ -91,7 +91,7 @@ Output binary: `target\release\volumey-rs.exe`.
 - Сохранение баланса каналов, ограничение максимальной громкости (с защитой от кратковременного выброса при калибровке AGC boost), синхронизация громкости окон.
 - Глобальные горячие клавиши: цикл устройств, открыть микшер, автовыравнивание (дБ), громкость `+`/`-`/`Mute`, активное окно `+`/`-`/`Mute`, отдельные хоткеи для приложений и устройств (активация, Mute, громкость `+`/`-`; совместимо с прежним 4-полевым форматом `device_hotkey_N`).
 - В меню трея: "Параметры звука Windows" (`ms-settings:sound`) и "Звук (Панель управления)" (`mmsys.cpl,,0`). Средний клик по иконке трея и пункт Mute всегда управляют устройством по умолчанию.
-- OSD-уведомления (4 угла, отступы, длительность, кнопка "Показать пример OSD" / "Preview OSD"), темы Auto/Light/Dark с проверенным контрастом WCAG даже при ярких акцентах Windows, языки RU/EN, горизонтальная прокрутка текстовых полей до 260 символов, кнопка "Сбросить" ("Reset"), восстановление иконки трея после перезапуска Explorer (`TaskbarCreated`).
+- OSD-уведомления (4 угла, отступы, длительность, кнопка "Показать пример OSD" / "Preview OSD"), кнопка **"Применить"** в Настройках (`v1.3.2`, PR #1) для сохранения и применения без закрытия окна с кратким откликом `"Применено"` и живым обновлением баннера конфликтов хоткеев, темы Auto/Light/Dark с проверенным контрастом WCAG даже при ярких акцентах Windows, языки RU/EN, горизонтальная прокрутка текстовых полей до 260 символов, кнопка "Сбросить" ("Reset"), восстановление иконки трея после перезапуска Explorer (`TaskbarCreated`).
 
 ### Сборка из исходников
 

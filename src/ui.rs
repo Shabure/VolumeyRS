@@ -4744,6 +4744,8 @@ fn on_settings_saved(cfg: AppConfig) {
         if !STATE.is_null() {
             (*STATE).apply_config(cfg);
             flush_pending_win32_from_state();
+            let failures = (*STATE).hotkey_failures.clone();
+            settings_ui::update_hotkey_failures_if_open(failures);
         }
     }
 }

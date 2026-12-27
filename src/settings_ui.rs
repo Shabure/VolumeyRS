@@ -28,6 +28,7 @@ const WM_SETCURSOR: u32 = 0x0020;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_TIMER: u32 = 0x0113;
 const TIMER_APP_HINT: usize = 1;
+const TIMER_APPLY_FEEDBACK: usize = 2;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -743,6 +744,7 @@ struct SettingsState {
     scroll_drag: Option<(i32, i32, i32)>, // (track_top, track_h, thumb_h)
     reset_confirm: bool,
     app_pick_hint_until: u64,
+    apply_feedback_until: u64,
     startup_err: Option<String>,
     on_save: fn(AppConfig),
     on_close: fn(),
@@ -777,6 +779,7 @@ pub(crate) fn open_settings_on_tab(
                     st.focused_text = None;
                     st.text_sel_all = false;
                     st.reset_confirm = false;
+                    st.apply_feedback_until = 0;
                     st.startup_err = None;
                     if initial_tab == SettingsTab::DevicesAndLimits || initial_tab == SettingsTab::Hotkeys {
                         st.devices = audio::list_playback_devices().unwrap_or_default();
@@ -894,6 +897,7 @@ pub(crate) fn open_settings_on_tab(
             scroll_drag: None,
             reset_confirm: false,
             app_pick_hint_until: 0,
+            apply_feedback_until: 0,
             startup_err: None,
             on_save,
             on_close,
@@ -914,6 +918,32 @@ pub fn close_settings_if_open() {
             }
         }
     }
+}
+
+pub(crate) fn update_hotkey_failures_if_open(failures: Vec<String>) {
+    unsafe {
+        if !SETTINGS.is_null() {
+            let st = &mut *SETTINGS;
+            if st.hotkey_failures != failures {
+                st.hotkey_failures = failures;
+                if IsWindow(st.hwnd) != 0 {
+                    InvalidateRect(st.hwnd, ptr::null(), 0);
+                }
+            }
+        }
+    }
+}
+
+fn bottom_bar_rects(w: i32, h: i32, s: f32, reset_confirm: bool) -> (Rect, Rect, Rect, Rect) {
+    let sc = |v: i32| ((v as f32) * s).round() as i32;
+    let reset_w = if reset_confirm { sc(150) } else { sc(110) };
+    let top = h - sc(48);
+    let bottom = h - sc(14);
+    let reset_rc = Rect { left: sc(20), top, right: sc(20) + reset_w, bottom };
+    let cancel_rc = Rect { left: w - sc(366), top, right: w - sc(258), bottom };
+    let apply_rc = Rect { left: w - sc(248), top, right: w - sc(140), bottom };
+    let save_rc = Rect { left: w - sc(130), top, right: w - sc(20), bottom };
+    (reset_rc, cancel_rc, apply_rc, save_rc)
 }
 
 impl SettingsState {
@@ -1051,6 +1081,9 @@ impl SettingsState {
         }
         if !matches!(act, HitAction::ResetDefaults) {
             self.reset_confirm = false;
+        }
+        if !matches!(act, HitAction::Apply | HitAction::Tab(_) | HitAction::ScrollBar { .. } | HitAction::PreviewOsd) {
+            self.apply_feedback_until = 0;
         }
         match act {
             HitAction::Tab(t) => {
@@ -1241,6 +1274,7 @@ impl SettingsState {
                     if let Err(e) = crate::config::set_launch_at_startup(self.launch_at_startup) {
                         crate::config::append_log(&format!("[WARN] set_launch_at_startup: {e}"));
                         self.startup_err = Some(e);
+                        self.apply_feedback_until = 0;
                         self.tab = SettingsTab::General;
                         self.scroll_y = 0;
                         self.recalc_hover = true;
@@ -1253,7 +1287,6 @@ impl SettingsState {
                 return if close {
                     Some(PostAction::SaveAndClose(self.on_save, self.draft.clone()))
                 } else {
-                    unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
                     Some(PostAction::SaveAndStay(self.on_save, self.draft.clone()))
                 };
             }
@@ -1306,6 +1339,7 @@ impl SettingsState {
         let dup_counts = self.collect_hotkey_counts();
         let now_tick = unsafe { GetTickCount64() };
         let show_app_hint = now_tick < self.app_pick_hint_until;
+        let show_apply_ok = now_tick < self.apply_feedback_until;
 
         unsafe {
             SetBkMode(mem_dc, TRANSPARENT_BK);
@@ -2209,11 +2243,8 @@ impl SettingsState {
 
             // Bottom Reset (2-click confirm) / Cancel / Apply / Save bar
             SelectObject(mem_dc, f_bold);
-            let reset_w = if self.reset_confirm { sc(150) } else { sc(110) };
-            let reset_rc = Rect { left: sc(20), top: h - sc(48), right: sc(20) + reset_w, bottom: h - sc(14) };
-            let cancel_rc = Rect { left: w - sc(366), top: h - sc(48), right: w - sc(258), bottom: h - sc(14) };
-            let apply_rc = Rect { left: w - sc(248), top: h - sc(48), right: w - sc(140), bottom: h - sc(14) };
-            let save_rc = Rect { left: w - sc(130), top: h - sc(48), right: w - sc(20), bottom: h - sc(14) };
+            let (reset_rc, cancel_rc, apply_rc, save_rc) = bottom_bar_rects(w, h, s, self.reset_confirm);
+            let reset_w = reset_rc.right - reset_rc.left;
             let reset_idx = self.hits.len();
             self.hits.push(Hit { rc: reset_rc, action: HitAction::ResetDefaults });
             let cancel_idx = self.hits.len();
@@ -2237,9 +2268,25 @@ impl SettingsState {
                 g.stroke_round_rect(cancel_rc.left as f32, cancel_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, if c_hov || c_prs { 1.2 } else { 1.0 }, if c_prs { pal.accent.argb(255) } else if c_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                 let a_hov = hover_idx == Some(apply_idx);
                 let a_prs = pressed_idx == Some(apply_idx);
-                let abg = if a_prs { pal.header_btn_pressed.argb(255) } else if a_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                let abg = if a_prs {
+                    pal.header_btn_pressed.argb(255)
+                } else if show_apply_ok {
+                    pal.accent_soft.argb(255)
+                } else if a_hov {
+                    pal.header_btn_hover.argb(255)
+                } else {
+                    pal.header_btn_bg.argb(255)
+                };
+                let a_bw = if a_hov || a_prs || show_apply_ok { 1.2 } else { 1.0 };
+                let a_bc = if a_prs || show_apply_ok {
+                    pal.accent.argb(255)
+                } else if a_hov {
+                    pal.border_hover.argb(255)
+                } else {
+                    pal.border.argb(255)
+                };
                 g.fill_round_rect(apply_rc.left as f32, apply_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, abg);
-                g.stroke_round_rect(apply_rc.left as f32, apply_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, if a_hov || a_prs { 1.2 } else { 1.0 }, if a_prs { pal.accent.argb(255) } else if a_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                g.stroke_round_rect(apply_rc.left as f32, apply_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, a_bw, a_bc);
                 let s_hov = hover_idx == Some(save_idx);
                 let s_prs = pressed_idx == Some(save_idx);
                 let sbg = if s_prs { pal.accent_pressed.argb(255) } else if s_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) };
@@ -2253,7 +2300,13 @@ impl SettingsState {
                 DT_CENTER,
             );
             Self::draw_text(mem_dc, tr("Отмена", "Cancel"), cancel_rc, pal.text.colorref(), DT_CENTER);
-            Self::draw_text(mem_dc, tr("Применить", "Apply"), apply_rc, pal.text.colorref(), DT_CENTER);
+            Self::draw_text(
+                mem_dc,
+                if show_apply_ok { tr("Применено", "Applied") } else { tr("Применить", "Apply") },
+                apply_rc,
+                if show_apply_ok { pal.accent_text.colorref() } else { pal.text.colorref() },
+                DT_CENTER,
+            );
             Self::draw_text(mem_dc, tr("Сохранить", "Save"), save_rc, pal.text_on_accent.colorref(), DT_CENTER);
 
             drop(gp);
@@ -2284,6 +2337,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
     }
     if msg == WM_DESTROY {
         KillTimer(hwnd, TIMER_APP_HINT);
+        KillTimer(hwnd, TIMER_APPLY_FEEDBACK);
         if !SETTINGS.is_null() {
             let mut owned = Box::from_raw(SETTINGS);
             SETTINGS = ptr::null_mut();
@@ -2322,6 +2376,12 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         WM_TIMER => {
             if w == TIMER_APP_HINT {
                 KillTimer(hwnd, TIMER_APP_HINT);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if w == TIMER_APPLY_FEEDBACK {
+                KillTimer(hwnd, TIMER_APPLY_FEEDBACK);
+                if !SETTINGS.is_null() {
+                    (*SETTINGS).apply_feedback_until = 0;
+                }
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
@@ -2457,6 +2517,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     }
                 }
                 if changed {
+                    st.apply_feedback_until = 0;
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 return 0;
@@ -2586,6 +2647,14 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     }
                     PostAction::SaveAndStay(cb, cfg) => {
                         cb(cfg);
+                        if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                            let st = &mut *SETTINGS;
+                            if st.startup_err.is_none() {
+                                st.apply_feedback_until = GetTickCount64().saturating_add(1600);
+                                SetTimer(hwnd, TIMER_APPLY_FEEDBACK, 1650, ptr::null_mut());
+                                InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        }
                     }
                     PostAction::ApplyThemeFrame(dark) => {
                         apply_dwm_frame(hwnd, dark);
@@ -3101,5 +3170,25 @@ mod tests {
         assert_eq!(cfg.agc_attack_ms, 26);
 
         assert!(!apply_step_scrub_delta(&mut cfg, StepId::AgcReleaseMs, 0));
+    }
+
+    #[test]
+    fn settings_bottom_bar_buttons_do_not_overlap_at_min_width() {
+        for dpi in [96u32, 120, 144, 192] {
+            let s = (dpi as f32) / 96.0;
+            let (w, h) = scaled_settings_client_size(dpi);
+            for reset_confirm in [false, true] {
+                let (reset_rc, cancel_rc, apply_rc, save_rc) = bottom_bar_rects(w, h, s, reset_confirm);
+                assert!(reset_rc.left > 0, "dpi={dpi} reset_confirm={reset_confirm}");
+                assert!(reset_rc.right + 50 < cancel_rc.left, "dpi={dpi} reset_confirm={reset_confirm}");
+                assert!(cancel_rc.right < apply_rc.left, "dpi={dpi} reset_confirm={reset_confirm}");
+                assert!(apply_rc.right < save_rc.left, "dpi={dpi} reset_confirm={reset_confirm}");
+                assert!(save_rc.right < w, "dpi={dpi} reset_confirm={reset_confirm}");
+                let min_btn_w = (100.0 * s) as i32;
+                for rc in [reset_rc, cancel_rc, apply_rc, save_rc] {
+                    assert!(rc.right - rc.left >= min_btn_w, "dpi={dpi} rc width too small");
+                }
+            }
+        }
     }
 }
