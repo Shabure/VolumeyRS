@@ -370,6 +370,7 @@ enum HitAction {
     RemoveDeviceHotkey(usize),
     PickDeviceIcon(usize),
     SaveAndApply,
+    Apply,
     Cancel,
 }
 
@@ -1234,7 +1235,8 @@ impl SettingsState {
             HitAction::PickDeviceIcon(i) => {
                 return Some(PostAction::PickDeviceIcon(i));
             }
-            HitAction::SaveAndApply => {
+            HitAction::SaveAndApply | HitAction::Apply => {
+                let close = matches!(act, HitAction::SaveAndApply);
                 if self.launch_at_startup != self.initial_launch_at_startup {
                     if let Err(e) = crate::config::set_launch_at_startup(self.launch_at_startup) {
                         crate::config::append_log(&format!("[WARN] set_launch_at_startup: {e}"));
@@ -1248,7 +1250,12 @@ impl SettingsState {
                     self.initial_launch_at_startup = self.launch_at_startup;
                     self.startup_err = None;
                 }
-                return Some(PostAction::SaveAndClose(self.on_save, self.draft.clone()));
+                return if close {
+                    Some(PostAction::SaveAndClose(self.on_save, self.draft.clone()))
+                } else {
+                    unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
+                    Some(PostAction::SaveAndStay(self.on_save, self.draft.clone()))
+                };
             }
             HitAction::Cancel => {
                 return Some(PostAction::CloseOnly);
@@ -2200,16 +2207,19 @@ impl SettingsState {
                 }
             }
 
-            // Bottom Reset (2-click confirm) / Cancel / Save bar
+            // Bottom Reset (2-click confirm) / Cancel / Apply / Save bar
             SelectObject(mem_dc, f_bold);
             let reset_w = if self.reset_confirm { sc(150) } else { sc(110) };
             let reset_rc = Rect { left: sc(20), top: h - sc(48), right: sc(20) + reset_w, bottom: h - sc(14) };
-            let cancel_rc = Rect { left: w - sc(248), top: h - sc(48), right: w - sc(140), bottom: h - sc(14) };
+            let cancel_rc = Rect { left: w - sc(366), top: h - sc(48), right: w - sc(258), bottom: h - sc(14) };
+            let apply_rc = Rect { left: w - sc(248), top: h - sc(48), right: w - sc(140), bottom: h - sc(14) };
             let save_rc = Rect { left: w - sc(130), top: h - sc(48), right: w - sc(20), bottom: h - sc(14) };
             let reset_idx = self.hits.len();
             self.hits.push(Hit { rc: reset_rc, action: HitAction::ResetDefaults });
             let cancel_idx = self.hits.len();
             self.hits.push(Hit { rc: cancel_rc, action: HitAction::Cancel });
+            let apply_idx = self.hits.len();
+            self.hits.push(Hit { rc: apply_rc, action: HitAction::Apply });
             let save_idx = self.hits.len();
             self.hits.push(Hit { rc: save_rc, action: HitAction::SaveAndApply });
             if let Some(ref g) = gp {
@@ -2225,6 +2235,11 @@ impl SettingsState {
                 let cbg = if c_prs { pal.header_btn_pressed.argb(255) } else if c_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
                 g.fill_round_rect(cancel_rc.left as f32, cancel_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, cbg);
                 g.stroke_round_rect(cancel_rc.left as f32, cancel_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, if c_hov || c_prs { 1.2 } else { 1.0 }, if c_prs { pal.accent.argb(255) } else if c_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
+                let a_hov = hover_idx == Some(apply_idx);
+                let a_prs = pressed_idx == Some(apply_idx);
+                let abg = if a_prs { pal.header_btn_pressed.argb(255) } else if a_hov { pal.header_btn_hover.argb(255) } else { pal.header_btn_bg.argb(255) };
+                g.fill_round_rect(apply_rc.left as f32, apply_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, abg);
+                g.stroke_round_rect(apply_rc.left as f32, apply_rc.top as f32, sc(108) as f32, sc(34) as f32, sc(6) as f32, if a_hov || a_prs { 1.2 } else { 1.0 }, if a_prs { pal.accent.argb(255) } else if a_hov { pal.border_hover.argb(255) } else { pal.border.argb(255) });
                 let s_hov = hover_idx == Some(save_idx);
                 let s_prs = pressed_idx == Some(save_idx);
                 let sbg = if s_prs { pal.accent_pressed.argb(255) } else if s_hov { pal.accent_hover.argb(255) } else { pal.accent.argb(255) };
@@ -2238,6 +2253,7 @@ impl SettingsState {
                 DT_CENTER,
             );
             Self::draw_text(mem_dc, tr("Отмена", "Cancel"), cancel_rc, pal.text.colorref(), DT_CENTER);
+            Self::draw_text(mem_dc, tr("Применить", "Apply"), apply_rc, pal.text.colorref(), DT_CENTER);
             Self::draw_text(mem_dc, tr("Сохранить", "Save"), save_rc, pal.text_on_accent.colorref(), DT_CENTER);
 
             drop(gp);
