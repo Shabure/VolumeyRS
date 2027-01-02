@@ -1633,6 +1633,8 @@ impl SettingsState {
             let gp = GpCanvas::from_hdc(mem_dc);
             if let Some(ref g) = gp {
                 g.fill_rect(0.0, 0.0, w as f32, h as f32, pal.bg.argb(255));
+            } else {
+                crate::gdiplus::fill_rect_opaque(mem_dc, 0, 0, w, h, pal.bg.argb(255));
             }
 
             let is_en_local = self.draft.language == AppLang::En;

@@ -151,8 +151,10 @@ fn api() -> Option<&'static GpApi> {
         let input = GdiplusStartupInput {
             gdiplus_version: 1,
             debug_event_callback: 0,
-            // Suppress background thread and external image codecs (vector primitives only).
-            suppress_background_thread: 1,
+            // Keep GDI+ background thread enabled: suppress_background_thread=1 requires a non-null
+            // GdiplusStartupOutput hook struct, otherwise GdiplusStartup fails with InvalidParameter (2).
+            // External image codecs stay suppressed (vector primitives only).
+            suppress_background_thread: 0,
             suppress_external_codecs: 1,
         };
         let mut token: usize = 0;
@@ -189,6 +191,27 @@ fn api() -> Option<&'static GpApi> {
         })
     })
     .as_ref()
+}
+
+pub fn fill_rect_opaque(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, argb: u32) {
+    if hdc.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    let cr = r | (g << 8) | (b << 16);
+    let rc = RectI {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
+    };
+    unsafe {
+        let _ = SetBkColor(hdc, cr);
+        // ETO_OPAQUE = 2
+        let _ = ExtTextOutW(hdc, 0, 0, 2, &rc, ptr::null(), 0, ptr::null());
+    }
 }
 
 pub fn shutdown_gdiplus() {
@@ -284,21 +307,11 @@ impl GpCanvas {
             return;
         }
         if (argb >> 24) == 0xFF && !self.hdc.is_null() {
-            let r = (argb >> 16) & 0xFF;
-            let g = (argb >> 8) & 0xFF;
-            let b = argb & 0xFF;
-            let cr = r | (g << 8) | (b << 16);
-            let rc = RectI {
-                left: x.round() as i32,
-                top: y.round() as i32,
-                right: (x + w).round() as i32,
-                bottom: (y + h).round() as i32,
-            };
-            unsafe {
-                let _ = SetBkColor(self.hdc, cr);
-                // ETO_OPAQUE = 2
-                let _ = ExtTextOutW(self.hdc, 0, 0, 2, &rc, ptr::null(), 0, ptr::null());
-            }
+            let lx = x.round() as i32;
+            let ty = y.round() as i32;
+            let rx = (x + w).round() as i32;
+            let by = (y + h).round() as i32;
+            fill_rect_opaque(self.hdc, lx, ty, rx.saturating_sub(lx), by.saturating_sub(ty), argb);
             return;
         }
         unsafe {
@@ -395,6 +408,102 @@ impl Drop for GpCanvas {
                 let _ = (self.api.delete_graphics)(self.g);
                 self.g = ptr::null_mut();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            bmi: *const BitmapInfo,
+            usage: u32,
+            bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+        fn DeleteObject(obj: *mut c_void) -> i32;
+        fn GdiFlush() -> i32;
+    }
+
+    #[test]
+    fn gdiplus_canvas_renders_real_dib_pixels() {
+        let w = 32i32;
+        let h = 32i32;
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: w,
+                bi_height: -h,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        unsafe {
+            let hdc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!hdc.is_null(), "CreateCompatibleDC failed");
+            let mut bits: *mut c_void = ptr::null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
+            assert!(!hbmp.is_null() && !bits.is_null(), "CreateDIBSection failed");
+            let old = SelectObject(hdc, hbmp);
+            let px = bits as *mut u32;
+
+            {
+                let gp = GpCanvas::from_hdc(hdc)
+                    .expect("GpCanvas::from_hdc must succeed (GdiplusStartup status=0)");
+                gp.fill_rect(0.0, 0.0, w as f32, h as f32, 0xFF12_3456);
+                gp.fill_round_rect(6.0, 6.0, 20.0, 20.0, 4.0, 0xFFAB_CDEF);
+            }
+            let _ = GdiFlush();
+
+            let corner = *px.add(0) & 0x00FF_FFFF;
+            let center = *px.add((16 * w + 16) as usize) & 0x00FF_FFFF;
+            assert_eq!(corner, 0x0012_3456, "background fill_rect pixel mismatch");
+            assert_eq!(center, 0x00AB_CDEF, "foreground fill_round_rect pixel mismatch");
+
+            fill_rect_opaque(hdc, 0, 0, 4, 4, 0xFF20_4060);
+            let _ = GdiFlush();
+            let fallback_px = *px.add(1) & 0x00FF_FFFF;
+            assert_eq!(fallback_px, 0x0020_4060, "fill_rect_opaque fallback pixel mismatch");
+
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc);
         }
     }
 }

@@ -2011,6 +2011,8 @@ fn render_popup_surface(
             g.stroke_line(wf, 0.5, wf, hf, 1.0, bc);
             g.stroke_line(wf, hf, 0.5, hf, 1.0, bc);
             g.stroke_line(0.5, hf, 0.5, 0.5, 1.0, bc);
+        } else {
+            crate::gdiplus::fill_rect_opaque(hdc, 0, 0, w, h, pal.bg.argb(255));
         }
 
         let pad = sc(14);
@@ -4798,6 +4800,8 @@ impl AppState {
             if let Some(ref g) = gp {
                 g.fill_rect(0.0, 0.0, w as f32, h as f32, pal.bg.argb(255));
                 g.stroke_round_rect(0.5, 0.5, (w - 1) as f32, (h - 1) as f32, sc(8) as f32, 1.2, pal.accent.argb(255));
+            } else {
+                crate::gdiplus::fill_rect_opaque(hdc, 0, 0, w, h, pal.bg.argb(255));
             }
             drop(gp);
             let old = SelectObject(hdc, font);
