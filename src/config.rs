@@ -150,6 +150,8 @@ pub struct HotkeySpec {
 pub struct CycleDeviceEntry {
     pub id: String,
     pub name: String,
+    pub mic_id: String,
+    pub mic_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -768,15 +770,14 @@ pub fn parse_ini(content: &str) -> AppConfig {
                 if let Some(num_s) = other.strip_prefix("cycle_device_") {
                     if let Ok(idx) = num_s.parse::<usize>() {
                         if !val.is_empty() {
-                            let (id, name) = if let Some(sep) = val.find('|') {
-                                (
-                                    unescape_ini_pipe(val[..sep].trim()),
-                                    unescape_ini_pipe(val[sep + 1..].trim()),
-                                )
-                            } else {
-                                (unescape_ini_pipe(val), String::new())
-                            };
-                            indexed_devices.push((idx, CycleDeviceEntry { id, name }));
+                            let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
+                            if !parts.is_empty() && !parts[0].is_empty() {
+                                let id = unescape_ini_pipe(parts[0]);
+                                let name = unescape_ini_pipe(parts.get(1).copied().unwrap_or(""));
+                                let mic_id = unescape_ini_pipe(parts.get(2).copied().unwrap_or(""));
+                                let mic_name = unescape_ini_pipe(parts.get(3).copied().unwrap_or(""));
+                                indexed_devices.push((idx, CycleDeviceEntry { id, name, mic_id, mic_name }));
+                            }
                         }
                     }
                 } else if let Some(num_s) = other.strip_prefix("device_icon_") {
@@ -882,12 +883,23 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
     out.push_str(&format!("fg_volume_down_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_down_hotkey)));
     out.push_str(&format!("fg_volume_mute_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_mute_hotkey)));
     for (i, d) in cfg.cycle_devices.iter().enumerate() {
-        out.push_str(&format!(
-            "cycle_device_{}={} | {}\n",
-            i + 1,
-            escape_ini_pipe(&d.id),
-            escape_ini_pipe(&d.name)
-        ));
+        if d.mic_id.is_empty() {
+            out.push_str(&format!(
+                "cycle_device_{}={} | {}\n",
+                i + 1,
+                escape_ini_pipe(&d.id),
+                escape_ini_pipe(&d.name)
+            ));
+        } else {
+            out.push_str(&format!(
+                "cycle_device_{}={} | {} | {} | {}\n",
+                i + 1,
+                escape_ini_pipe(&d.id),
+                escape_ini_pipe(&d.name),
+                escape_ini_pipe(&d.mic_id),
+                escape_ini_pipe(&d.mic_name)
+            ));
+        }
     }
     for (i, (id, spec)) in cfg.device_icons.iter().enumerate() {
         out.push_str(&format!(
@@ -1305,10 +1317,14 @@ mod tests {
                 CycleDeviceEntry {
                     id: "{id1}".to_string(),
                     name: "Динамики (Realtek(R) Audio)".to_string(),
+                    mic_id: "{mic1}".to_string(),
+                    mic_name: "Микрофон (Realtek)".to_string(),
                 },
                 CycleDeviceEntry {
                     id: "{id2}".to_string(),
                     name: "Станция Алиса (Станция Мини 3 Stereo)".to_string(),
+                    mic_id: String::new(),
+                    mic_name: String::new(),
                 },
             ],
             device_icons: vec![("{id1}".to_string(), "headset".to_string())],
@@ -1367,6 +1383,9 @@ mod tests {
         assert_eq!(p.osd_horizontal_indent, 24);
         assert_eq!(p.osd_display_sec, 4);
         assert!(p.osd_react_all);
+        assert_eq!(p.cycle_devices[0].mic_id, "{mic1}");
+        assert_eq!(p.cycle_devices[0].mic_name, "Микрофон (Realtek)");
+        assert!(p.cycle_devices[1].mic_id.is_empty());
         assert_eq!(p.cycle_devices[1].name, "Станция Алиса (Станция Мини 3 Stereo)");
         assert_eq!(p.app_hotkeys.len(), 1);
         assert_eq!(p.app_hotkeys[0].mute_hotkey, "Ctrl+Shift+M");
@@ -1431,6 +1450,8 @@ mod tests {
         cfg.cycle_devices.push(CycleDeviceEntry {
             id: "dev|1".to_string(),
             name: "Speakers | Realtek (100%)".to_string(),
+            mic_id: "mic|1".to_string(),
+            mic_name: "Mic | USB 100%".to_string(),
         });
         cfg.app_hotkeys.push(EntityHotkey {
             target_key: "app|main.exe".to_string(),
@@ -1445,6 +1466,8 @@ mod tests {
         let parsed = parse_ini(&ini);
         assert_eq!(parsed.cycle_devices[0].id, "dev|1");
         assert_eq!(parsed.cycle_devices[0].name, "Speakers | Realtek (100%)");
+        assert_eq!(parsed.cycle_devices[0].mic_id, "mic|1");
+        assert_eq!(parsed.cycle_devices[0].mic_name, "Mic | USB 100%");
         assert_eq!(parsed.app_hotkeys[0].target_key, "app|main.exe");
         assert_eq!(parsed.app_hotkeys[0].label, "Player | Hi-Fi 50%");
     }

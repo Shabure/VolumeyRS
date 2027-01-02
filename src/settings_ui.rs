@@ -358,6 +358,7 @@ enum HitAction {
     ToggleCycleDevice(usize),
     RemoveCycleDevice(usize),
     MoveCycleDevice(usize, i32),
+    PickCycleMic(usize),
     ScrollBar {
         track_top: i32,
         track_h: i32,
@@ -613,6 +614,7 @@ enum PostAction {
     PickAppToAdd,
     PickDeviceToAdd,
     PickDeviceIcon(usize),
+    PickCycleMic(usize),
 }
 
 pub fn scaled_settings_client_size(dpi: u32) -> (i32, i32) {
@@ -724,6 +726,7 @@ struct SettingsState {
     launch_at_startup: bool,
     initial_launch_at_startup: bool,
     devices: Vec<AudioDevice>,
+    capture_devices: Vec<AudioDevice>,
     dev_icon_previews: HashMap<(usize, String, i32), *mut c_void>,
     gdi: SettingsGdiCache,
     tab: SettingsTab,
@@ -870,6 +873,7 @@ pub(crate) fn open_settings_on_tab(
         let dark = effective_is_dark(cfg.theme_mode);
         apply_dwm_frame(hwnd, dark);
         let devices = audio::list_playback_devices().unwrap_or_default();
+        let capture_devices = audio::list_capture_devices().unwrap_or_default();
         let startup_on = crate::config::is_launch_at_startup();
         SETTINGS = Box::into_raw(Box::new(SettingsState {
             hwnd,
@@ -877,6 +881,7 @@ pub(crate) fn open_settings_on_tab(
             launch_at_startup: startup_on,
             initial_launch_at_startup: startup_on,
             devices,
+            capture_devices,
             dev_icon_previews: HashMap::new(),
             gdi: SettingsGdiCache::empty(),
             tab: initial_tab,
@@ -1203,6 +1208,8 @@ impl SettingsState {
                         self.draft.cycle_devices.push(CycleDeviceEntry {
                             id: dev.id.clone(),
                             name: dev.name.clone(),
+                            mic_id: String::new(),
+                            mic_name: String::new(),
                         });
                     }
                 }
@@ -1218,6 +1225,9 @@ impl SettingsState {
                 if pos < self.draft.cycle_devices.len() && dst >= 0 && dst < len {
                     self.draft.cycle_devices.swap(pos, dst as usize);
                 }
+            }
+            HitAction::PickCycleMic(pos) => {
+                return Some(PostAction::PickCycleMic(pos));
             }
             HitAction::ScrollBar { .. } => {}
             HitAction::PreviewOsd => {
@@ -1425,10 +1435,11 @@ impl SettingsState {
                 }
                 SettingsTab::Osd => 7 * row_h + sc(22),
                 SettingsTab::DevicesAndLimits => {
+                    let mic_row_h = sc(30);
                     13 * row_h
                         + sc(8)
                         + row_h
-                        + (self.draft.cycle_devices.len() as i32) * row_h
+                        + (self.draft.cycle_devices.len() as i32) * (row_h + mic_row_h)
                         + (unchecked_devs as i32) * row_h
                         + (if self.devices.is_empty() && self.draft.cycle_devices.is_empty() { row_h } else { 0 })
                         + sc(8)
@@ -2107,6 +2118,72 @@ impl SettingsState {
                             );
                         }
                         y += row_h;
+                        let mic_row_h = sc(30);
+                        if row_vis(y) {
+                            let mic_id = self.draft.cycle_devices[cpos].mic_id.clone();
+                            let mic_name_saved = self.draft.cycle_devices[cpos].mic_name.clone();
+                            let (mic_label, mic_offline) = if mic_id.is_empty() {
+                                (tr("Микрофон: Не переключать", "Microphone: Don't switch").to_string(), false)
+                            } else if let Some(m) = self.capture_devices.iter().find(|m| m.id.eq_ignore_ascii_case(&mic_id)) {
+                                (format!("{}: {}", tr("Микрофон", "Microphone"), m.name), false)
+                            } else {
+                                let fallback = if mic_name_saved.is_empty() { mic_id.clone() } else { mic_name_saved };
+                                (format!("{}: {} ({})", tr("Микрофон", "Microphone"), fallback, tr("отключён", "offline")), true)
+                            };
+                            let mic_rc = Rect { left: lx + sc(28), top: y + sc(2), right: rx, bottom: y + mic_row_h - sc(4) };
+                            let m_idx = push_clipped(&mut self.hits, mic_rc, HitAction::PickCycleMic(cpos));
+                            let m_hov = m_idx.is_some() && hover_idx == m_idx;
+                            let m_prs = m_idx.is_some() && pressed_idx == m_idx;
+                            if let Some(ref g) = gp {
+                                let mbg = if m_prs {
+                                    pal.header_btn_pressed.argb(255)
+                                } else if m_hov {
+                                    pal.header_btn_hover.argb(255)
+                                } else {
+                                    pal.header_btn_bg.argb(255)
+                                };
+                                let mborder = if m_prs {
+                                    pal.accent.argb(255)
+                                } else if mic_offline {
+                                    pal.danger.argb(255)
+                                } else if m_hov {
+                                    pal.border_hover.argb(255)
+                                } else {
+                                    pal.border.argb(255)
+                                };
+                                g.fill_round_rect(
+                                    mic_rc.left as f32,
+                                    mic_rc.top as f32,
+                                    (mic_rc.right - mic_rc.left) as f32,
+                                    (mic_rc.bottom - mic_rc.top) as f32,
+                                    sc(5) as f32,
+                                    mbg,
+                                );
+                                g.stroke_round_rect(
+                                    mic_rc.left as f32,
+                                    mic_rc.top as f32,
+                                    (mic_rc.right - mic_rc.left) as f32,
+                                    (mic_rc.bottom - mic_rc.top) as f32,
+                                    sc(5) as f32,
+                                    if m_hov || m_prs { 1.1 } else { 1.0 },
+                                    mborder,
+                                );
+                            }
+                            let icon_rc = Rect { left: mic_rc.left + sc(6), top: mic_rc.top, right: mic_rc.left + sc(26), bottom: mic_rc.bottom };
+                            let chev_rc = Rect { left: mic_rc.right - sc(24), top: mic_rc.top, right: mic_rc.right - sc(4), bottom: mic_rc.bottom };
+                            let text_rc = Rect { left: mic_rc.left + sc(28), top: mic_rc.top, right: mic_rc.right - sc(26), bottom: mic_rc.bottom };
+                            let mic_col = if mic_offline {
+                                pal.danger.colorref()
+                            } else if mic_id.is_empty() {
+                                pal.text_dim.colorref()
+                            } else {
+                                pal.text.colorref()
+                            };
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE720, icon_rc, mic_col);
+                            Self::draw_mdl2(mem_dc, f_mdl2, f_body, 0xE70D, chev_rc, pal.text_dim.colorref());
+                            Self::draw_text(mem_dc, &mic_label, text_rc, mic_col, DT_LEFT | DT_END_ELLIPSIS);
+                        }
+                        y += mic_row_h;
                     }
                     for (idx, dev) in self.devices.iter().enumerate() {
                         if self.draft.cycle_devices.iter().any(|e| e.id.eq_ignore_ascii_case(&dev.id)) {
@@ -2757,6 +2834,82 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                                     vol_up_hotkey: String::new(),
                                                     vol_down_hotkey: String::new(),
                                                 });
+                                            }
+                                        }
+                                    }
+                                    InvalidateRect(hwnd, ptr::null(), 0);
+                                }
+                            }
+                        }
+                    }
+                    PostAction::PickCycleMic(cpos) => {
+                        let info_opt = {
+                            let st = &*SETTINGS;
+                            st.draft.cycle_devices.get(cpos).map(|e| {
+                                (
+                                    e.mic_id.clone(),
+                                    e.mic_name.clone(),
+                                    st.capture_devices
+                                        .iter()
+                                        .map(|m| (m.id.clone(), m.name.clone()))
+                                        .collect::<Vec<_>>(),
+                                    st.draft.language == AppLang::En,
+                                )
+                            })
+                        };
+                        if let Some((cur_mic_id, cur_mic_name, caps, is_en)) = info_opt {
+                            let menu = CreatePopupMenu();
+                            if !menu.is_null() {
+                                let none_flags = MF_STRING | if cur_mic_id.is_empty() { MF_CHECKED } else { 0 };
+                                AppendMenuW(
+                                    menu,
+                                    none_flags,
+                                    400,
+                                    wide(if is_en { "Don't switch" } else { "Не переключать" }).as_ptr(),
+                                );
+                                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                                let mut found_cur = cur_mic_id.is_empty();
+                                for (i, (id, name)) in caps.iter().enumerate() {
+                                    let active = !cur_mic_id.is_empty() && id.eq_ignore_ascii_case(&cur_mic_id);
+                                    if active {
+                                        found_cur = true;
+                                    }
+                                    let flags = MF_STRING | if active { MF_CHECKED } else { 0 };
+                                    AppendMenuW(menu, flags, 401 + i, wide(name).as_ptr());
+                                }
+                                if !found_cur {
+                                    let label = if is_en {
+                                        format!("{} (offline)", if cur_mic_name.is_empty() { &cur_mic_id } else { &cur_mic_name })
+                                    } else {
+                                        format!("{} (отключён)", if cur_mic_name.is_empty() { &cur_mic_id } else { &cur_mic_name })
+                                    };
+                                    AppendMenuW(menu, MF_STRING | MF_CHECKED, 0, wide(&label).as_ptr());
+                                }
+                                if caps.is_empty() && found_cur {
+                                    AppendMenuW(
+                                        menu,
+                                        MF_STRING,
+                                        0,
+                                        wide(if is_en { "No active microphones" } else { "Нет активных микрофонов" }).as_ptr(),
+                                    );
+                                }
+                                let mut pt = Point::default();
+                                GetCursorPos(&mut pt);
+                                SetForegroundWindow(hwnd);
+                                let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                                DestroyMenu(menu);
+                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                    let st = &mut *SETTINGS;
+                                    st.pressed_idx = None;
+                                    if let Some(entry) = st.draft.cycle_devices.get_mut(cpos) {
+                                        if cmd == 400 {
+                                            entry.mic_id.clear();
+                                            entry.mic_name.clear();
+                                        } else if cmd >= 401 {
+                                            if let Some((id, name)) = caps.get(cmd - 401) {
+                                                entry.mic_id = id.clone();
+                                                entry.mic_name = name.clone();
                                             }
                                         }
                                     }

@@ -40,6 +40,7 @@ const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const COINIT_MULTITHREADED: u32 = 0x0;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 const E_RENDER: i32 = 0;
+const E_CAPTURE: i32 = 1;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 const STGM_READ: u32 = 0;
 const VT_UI4: u16 = 19;
@@ -454,15 +455,19 @@ pub fn clear_pid_exe_cache() {
     PID_EXE_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
-unsafe fn get_default_endpoint(en: &ComPtr) -> Result<ComPtr, i32> {
+unsafe fn get_default_endpoint_for_flow(en: &ComPtr, flow: i32) -> Result<ComPtr, i32> {
     type FnGetDef = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32;
     let func: FnGetDef = std::mem::transmute(en.vtbl(4));
     let mut raw: *mut c_void = ptr::null_mut();
-    let hr = func(en.0, E_RENDER, 0, &mut raw);
+    let hr = func(en.0, flow, 0, &mut raw);
     if hr < 0 {
         return Err(hr);
     }
     ComPtr::from_raw(raw).ok_or(-1)
+}
+
+unsafe fn get_default_endpoint(en: &ComPtr) -> Result<ComPtr, i32> {
+    get_default_endpoint_for_flow(en, E_RENDER)
 }
 
 unsafe fn get_endpoint_by_id(en: &ComPtr, device_id: &str) -> Result<ComPtr, i32> {
@@ -1836,9 +1841,9 @@ impl DragCache {
     }
 }
 
-pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
+fn list_devices_by_flow(flow: i32) -> Result<Vec<AudioDevice>, i32> {
     with_enumerator(|en| {
-        let def_id = unsafe { get_default_endpoint(en).and_then(|d| device_id(&d)).unwrap_or_default() };
+        let def_id = unsafe { get_default_endpoint_for_flow(en, flow).and_then(|d| device_id(&d)).unwrap_or_default() };
         type FnEnum = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
         type FnCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
         type FnItem = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
@@ -1847,7 +1852,7 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
         unsafe {
             let enum_fn: FnEnum = std::mem::transmute(en.vtbl(3));
             let mut col_raw: *mut c_void = ptr::null_mut();
-            let hr = enum_fn(en.0, E_RENDER, DEVICE_STATE_ACTIVE, &mut col_raw);
+            let hr = enum_fn(en.0, flow, DEVICE_STATE_ACTIVE, &mut col_raw);
             if hr < 0 {
                 return Err(hr);
             }
@@ -1870,7 +1875,11 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
                 };
                 let Ok(id) = device_id(&dev) else { continue };
                 let (name, icon_path, form_factor) = device_properties(&dev);
-                let glyph = classify_device_glyph_ex(&name, form_factor, &icon_path);
+                let glyph = if flow == E_CAPTURE {
+                    0xE720
+                } else {
+                    classify_device_glyph_ex(&name, form_factor, &icon_path)
+                };
                 let (vol, muted) = activate_endpoint_volume(&dev)
                     .map(|ep| endpoint_get_vol_mute(&ep))
                     .unwrap_or((0, false));
@@ -1888,6 +1897,14 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
         }
         Ok(out)
     })
+}
+
+pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
+    list_devices_by_flow(E_RENDER)
+}
+
+pub fn list_capture_devices() -> Result<Vec<AudioDevice>, i32> {
+    list_devices_by_flow(E_CAPTURE)
 }
 
 pub fn set_default_device(dev_id: &str) -> Result<(), i32> {
@@ -1919,18 +1936,27 @@ pub fn set_default_device(dev_id: &str) -> Result<(), i32> {
     Ok(())
 }
 
-pub(crate) fn select_next_cycle_device<'a>(
+pub(crate) fn select_next_cycle_pair<'a>(
     active: &'a [AudioDevice],
-    configured: &[CycleDeviceEntry],
-) -> Option<&'a AudioDevice> {
+    configured: &'a [CycleDeviceEntry],
+) -> Option<(&'a AudioDevice, Option<&'a CycleDeviceEntry>)> {
     if active.is_empty() {
         return None;
     }
     if active.len() == 1 {
-        return Some(&active[0]);
+        let matched = configured.iter().find(|entry| {
+            if !entry.id.is_empty() {
+                active[0].id.eq_ignore_ascii_case(&entry.id)
+            } else {
+                let ek = unicode_key(&entry.name);
+                (!ek.is_empty() && unicode_key(&active[0].name) == ek)
+                    || match_device_name(&active[0].name, &entry.name)
+            }
+        });
+        return Some((&active[0], matched));
     }
 
-    let mut ordered: Vec<&AudioDevice> = Vec::new();
+    let mut ordered: Vec<(&AudioDevice, Option<&CycleDeviceEntry>)> = Vec::new();
     for entry in configured {
         let hit = if !entry.id.is_empty() {
             active.iter().find(|d| d.id.eq_ignore_ascii_case(&entry.id))
@@ -1942,34 +1968,50 @@ pub(crate) fn select_next_cycle_device<'a>(
                 .or_else(|| active.iter().find(|d| match_device_name(&d.name, &entry.name)))
         };
         if let Some(dev) = hit {
-            if !ordered.iter().any(|x| x.id.eq_ignore_ascii_case(&dev.id)) {
-                ordered.push(dev);
+            if !ordered.iter().any(|(x, _)| x.id.eq_ignore_ascii_case(&dev.id)) {
+                ordered.push((dev, Some(entry)));
             }
         }
     }
-    let pool: Vec<&AudioDevice> = if ordered.len() >= 2 {
+    let pool: Vec<(&AudioDevice, Option<&CycleDeviceEntry>)> = if ordered.len() >= 2 {
         ordered
     } else {
-        active.iter().collect()
+        active.iter().map(|d| (d, None)).collect()
     };
 
-    let next_idx = match pool.iter().position(|d| d.is_default) {
+    let next_idx = match pool.iter().position(|(d, _)| d.is_default) {
         Some(cur) => (cur + 1) % pool.len(),
         None => 0,
     };
     Some(pool[next_idx])
 }
 
+#[cfg(test)]
+pub(crate) fn select_next_cycle_device<'a>(
+    active: &'a [AudioDevice],
+    configured: &'a [CycleDeviceEntry],
+) -> Option<&'a AudioDevice> {
+    select_next_cycle_pair(active, configured).map(|(dev, _)| dev)
+}
+
 pub fn cycle_device(configured: &[CycleDeviceEntry]) -> Result<AudioDevice, String> {
     let active = list_playback_devices().map_err(|e| format!("list devices HRESULT=0x{e:08X}"))?;
-    let next = select_next_cycle_device(&active, configured)
-        .ok_or_else(|| "no active playback devices".to_string())?
-        .clone();
+    let (next_ref, matched_entry) = select_next_cycle_pair(&active, configured)
+        .ok_or_else(|| "no active playback devices".to_string())?;
+    let next = next_ref.clone();
+    let mic_id = matched_entry
+        .map(|e| e.mic_id.clone())
+        .filter(|id| !id.is_empty());
     if active.len() < 2 {
         return Ok(next);
     }
     set_default_device(&next.id)
         .map_err(|e| format!("SetDefaultEndpoint failed HRESULT=0x{e:08X}"))?;
+    if let Some(mid) = mic_id {
+        if let Err(e) = set_default_device(&mid) {
+            crate::config::append_log(&format!("[WARN] cycle_device mic switch ({mid}) failed HRESULT=0x{e:08X}"));
+        }
+    }
     Ok(next)
 }
 
@@ -3275,11 +3317,22 @@ mod tests {
         ];
         // Current default is outside configured pool -> must pick pool[0], NOT pool[1].
         let configured = vec![
-            CycleDeviceEntry { id: "{ID-USB}".to_string(), name: "Динамики".to_string() },
-            CycleDeviceEntry { id: "{ID-SP}".to_string(), name: "Realtek".to_string() },
+            CycleDeviceEntry {
+                id: "{ID-USB}".to_string(),
+                name: "Динамики".to_string(),
+                mic_id: "{mic-usb}".to_string(),
+                mic_name: "Микрофон USB".to_string(),
+            },
+            CycleDeviceEntry {
+                id: "{ID-SP}".to_string(),
+                name: "Realtek".to_string(),
+                mic_id: String::new(),
+                mic_name: String::new(),
+            },
         ];
-        let picked = select_next_cycle_device(&active, &configured).unwrap();
+        let (picked, entry) = select_next_cycle_pair(&active, &configured).unwrap();
         assert_eq!(picked.id, "{id-usb}");
+        assert_eq!(entry.unwrap().mic_id, "{mic-usb}");
 
         // Offline device with non-empty id must NOT hijack an active device via substring name.
         let active2 = vec![
@@ -3287,8 +3340,18 @@ mod tests {
             mk("{id-hdmi}", "HDMI Monitor", false),
         ];
         let configured2 = vec![
-            CycleDeviceEntry { id: "{id-offline}".to_string(), name: "Динамики".to_string() },
-            CycleDeviceEntry { id: "{id-hdmi}".to_string(), name: "HDMI".to_string() },
+            CycleDeviceEntry {
+                id: "{id-offline}".to_string(),
+                name: "Динамики".to_string(),
+                mic_id: String::new(),
+                mic_name: String::new(),
+            },
+            CycleDeviceEntry {
+                id: "{id-hdmi}".to_string(),
+                name: "HDMI".to_string(),
+                mic_id: String::new(),
+                mic_name: String::new(),
+            },
         ];
         // Only 1 configured match -> falls back to active list and steps from usb to hdmi.
         let picked2 = select_next_cycle_device(&active2, &configured2).unwrap();
