@@ -153,6 +153,14 @@ pub struct CycleDeviceEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceMicLink {
+    pub output_id: String,
+    pub output_name: String,
+    pub mic_id: String,
+    pub mic_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityHotkey {
     pub target_key: String,
     pub label: String,
@@ -217,6 +225,7 @@ pub struct AppConfig {
     pub device_view_at_bottom: bool,
     pub display_device_icon_at_tray: bool,
     pub auto_switch_on_device_select: bool,
+    pub sync_mic_on_external_switch: bool,
     pub remember_last_position: bool,
     pub window_top: Option<i32>,
     pub window_left: Option<i32>,
@@ -241,6 +250,7 @@ pub struct AppConfig {
     pub fg_volume_mute_hotkey: String,
     // Lists
     pub cycle_devices: Vec<CycleDeviceEntry>,
+    pub device_mics: Vec<DeviceMicLink>,
     pub device_icons: Vec<(String, String)>,
     pub app_hotkeys: Vec<EntityHotkey>,
     pub device_hotkeys: Vec<EntityHotkey>,
@@ -269,6 +279,54 @@ impl AppConfig {
             *existing = trimmed.to_string();
         } else {
             self.device_icons.push((dev_id.to_string(), trimmed.to_string()));
+        }
+    }
+
+    pub fn get_device_mic(&self, output_id: &str) -> Option<&DeviceMicLink> {
+        let oid = output_id.trim();
+        if oid.is_empty() {
+            return None;
+        }
+        self.device_mics
+            .iter()
+            .find(|m| m.output_id.eq_ignore_ascii_case(oid) && !m.mic_id.trim().is_empty())
+    }
+
+    pub fn set_device_mic(
+        &mut self,
+        output_id: &str,
+        output_name: String,
+        mic_id: String,
+        mic_name: String,
+    ) {
+        let oid = output_id.trim();
+        let mid = mic_id.trim();
+        if oid.is_empty() {
+            return;
+        }
+        if mid.is_empty() {
+            self.device_mics.retain(|m| !m.output_id.eq_ignore_ascii_case(oid));
+            return;
+        }
+        let oname = output_name.trim().to_string();
+        let mname = mic_name.trim().to_string();
+        if let Some(existing) = self
+            .device_mics
+            .iter_mut()
+            .find(|m| m.output_id.eq_ignore_ascii_case(oid))
+        {
+            if !oname.is_empty() {
+                existing.output_name = oname;
+            }
+            existing.mic_id = mid.to_string();
+            existing.mic_name = mname;
+        } else {
+            self.device_mics.push(DeviceMicLink {
+                output_id: oid.to_string(),
+                output_name: oname,
+                mic_id: mid.to_string(),
+                mic_name: mname,
+            });
         }
     }
 }
@@ -300,6 +358,7 @@ impl Default for AppConfig {
             device_view_at_bottom: false,
             display_device_icon_at_tray: false,
             auto_switch_on_device_select: true,
+            sync_mic_on_external_switch: true,
             remember_last_position: false,
             window_top: None,
             window_left: None,
@@ -321,6 +380,7 @@ impl Default for AppConfig {
             fg_volume_down_hotkey: String::new(),
             fg_volume_mute_hotkey: String::new(),
             cycle_devices: Vec::new(),
+            device_mics: Vec::new(),
             device_icons: Vec::new(),
             app_hotkeys: Vec::new(),
             device_hotkeys: Vec::new(),
@@ -618,6 +678,8 @@ fn parse_device_hotkey(val: &str) -> Option<EntityHotkey> {
 pub fn parse_ini(content: &str) -> AppConfig {
     let mut cfg = AppConfig::default();
     let mut indexed_devices: Vec<(usize, CycleDeviceEntry)> = Vec::new();
+    let mut indexed_dev_mics: Vec<(usize, DeviceMicLink)> = Vec::new();
+    let mut migrated_cycle_mics: Vec<(usize, DeviceMicLink)> = Vec::new();
     let mut indexed_dev_icons: Vec<(usize, (String, String))> = Vec::new();
     let mut indexed_app_hks: Vec<(usize, EntityHotkey)> = Vec::new();
     let mut indexed_dev_hks: Vec<(usize, EntityHotkey)> = Vec::new();
@@ -715,6 +777,9 @@ pub fn parse_ini(content: &str) -> AppConfig {
             "auto_switch_on_device_select" => {
                 cfg.auto_switch_on_device_select = parse_bool(val, cfg.auto_switch_on_device_select)
             }
+            "sync_mic_on_external_switch" => {
+                cfg.sync_mic_on_external_switch = parse_bool(val, cfg.sync_mic_on_external_switch)
+            }
             "remember_last_position" => {
                 cfg.remember_last_position = parse_bool(val, cfg.remember_last_position)
             }
@@ -768,15 +833,44 @@ pub fn parse_ini(content: &str) -> AppConfig {
                 if let Some(num_s) = other.strip_prefix("cycle_device_") {
                     if let Ok(idx) = num_s.parse::<usize>() {
                         if !val.is_empty() {
-                            let (id, name) = if let Some(sep) = val.find('|') {
-                                (
-                                    unescape_ini_pipe(val[..sep].trim()),
-                                    unescape_ini_pipe(val[sep + 1..].trim()),
-                                )
-                            } else {
-                                (unescape_ini_pipe(val), String::new())
-                            };
+                            let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
+                            let id = unescape_ini_pipe(parts.first().copied().unwrap_or(""));
+                            let name = unescape_ini_pipe(parts.get(1).copied().unwrap_or(""));
+                            let mic_id = unescape_ini_pipe(parts.get(2).copied().unwrap_or(""));
+                            let mic_name = unescape_ini_pipe(parts.get(3).copied().unwrap_or(""));
+                            if !id.is_empty() && !mic_id.is_empty() {
+                                migrated_cycle_mics.push((
+                                    idx,
+                                    DeviceMicLink {
+                                        output_id: id.clone(),
+                                        output_name: name.clone(),
+                                        mic_id,
+                                        mic_name,
+                                    },
+                                ));
+                            }
                             indexed_devices.push((idx, CycleDeviceEntry { id, name }));
+                        }
+                    }
+                } else if let Some(num_s) = other.strip_prefix("device_mic_") {
+                    if let Ok(idx) = num_s.parse::<usize>() {
+                        if !val.is_empty() {
+                            let parts: Vec<&str> = val.split('|').map(|s| s.trim()).collect();
+                            let output_id = unescape_ini_pipe(parts.first().copied().unwrap_or(""));
+                            let output_name = unescape_ini_pipe(parts.get(1).copied().unwrap_or(""));
+                            let mic_id = unescape_ini_pipe(parts.get(2).copied().unwrap_or(""));
+                            let mic_name = unescape_ini_pipe(parts.get(3).copied().unwrap_or(""));
+                            if !output_id.is_empty() && !mic_id.is_empty() {
+                                indexed_dev_mics.push((
+                                    idx,
+                                    DeviceMicLink {
+                                        output_id,
+                                        output_name,
+                                        mic_id,
+                                        mic_name,
+                                    },
+                                ));
+                            }
                         }
                     }
                 } else if let Some(num_s) = other.strip_prefix("device_icon_") {
@@ -812,6 +906,18 @@ pub fn parse_ini(content: &str) -> AppConfig {
     }
     indexed_devices.sort_by_key(|(i, _)| *i);
     cfg.cycle_devices = indexed_devices.into_iter().map(|(_, e)| e).collect();
+    indexed_dev_mics.sort_by_key(|(i, _)| *i);
+    cfg.device_mics = indexed_dev_mics.into_iter().map(|(_, e)| e).collect();
+    migrated_cycle_mics.sort_by_key(|(i, _)| *i);
+    for (_, link) in migrated_cycle_mics {
+        if !cfg
+            .device_mics
+            .iter()
+            .any(|m| m.output_id.eq_ignore_ascii_case(&link.output_id))
+        {
+            cfg.device_mics.push(link);
+        }
+    }
     indexed_dev_icons.sort_by_key(|(i, _)| *i);
     cfg.device_icons = indexed_dev_icons.into_iter().map(|(_, e)| e).collect();
     indexed_app_hks.sort_by_key(|(i, _)| *i);
@@ -855,6 +961,10 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
         "auto_switch_on_device_select={}\n",
         cfg.auto_switch_on_device_select
     ));
+    out.push_str(&format!(
+        "sync_mic_on_external_switch={}\n",
+        cfg.sync_mic_on_external_switch
+    ));
     out.push_str(&format!("remember_last_position={}\n", cfg.remember_last_position));
     if let Some(t) = cfg.window_top {
         out.push_str(&format!("window_top={t}\n"));
@@ -887,6 +997,16 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
             i + 1,
             escape_ini_pipe(&d.id),
             escape_ini_pipe(&d.name)
+        ));
+    }
+    for (i, m) in cfg.device_mics.iter().enumerate() {
+        out.push_str(&format!(
+            "device_mic_{}={} | {} | {} | {}\n",
+            i + 1,
+            escape_ini_pipe(&m.output_id),
+            escape_ini_pipe(&m.output_name),
+            escape_ini_pipe(&m.mic_id),
+            escape_ini_pipe(&m.mic_name)
         ));
     }
     for (i, (id, spec)) in cfg.device_icons.iter().enumerate() {
@@ -1281,6 +1401,7 @@ mod tests {
             device_view_at_bottom: true,
             display_device_icon_at_tray: true,
             auto_switch_on_device_select: false,
+            sync_mic_on_external_switch: false,
             remember_last_position: true,
             window_top: Some(250),
             window_left: Some(1200),
@@ -1311,6 +1432,12 @@ mod tests {
                     name: "Станция Алиса (Станция Мини 3 Stereo)".to_string(),
                 },
             ],
+            device_mics: vec![DeviceMicLink {
+                output_id: "{id1}".to_string(),
+                output_name: "Динамики (Realtek(R) Audio)".to_string(),
+                mic_id: "{mic1}".to_string(),
+                mic_name: "Микрофон (Realtek)".to_string(),
+            }],
             device_icons: vec![("{id1}".to_string(), "headset".to_string())],
             app_hotkeys: vec![EntityHotkey {
                 target_key: "chrome.exe".to_string(),
@@ -1356,6 +1483,7 @@ mod tests {
         assert!(p.device_view_at_bottom);
         assert!(p.display_device_icon_at_tray);
         assert!(!p.auto_switch_on_device_select);
+        assert!(!p.sync_mic_on_external_switch);
         assert!(p.remember_last_position);
         assert_eq!(p.window_top, Some(250));
         assert_eq!(p.window_left, Some(1200));
@@ -1368,6 +1496,10 @@ mod tests {
         assert_eq!(p.osd_display_sec, 4);
         assert!(p.osd_react_all);
         assert_eq!(p.cycle_devices[1].name, "Станция Алиса (Станция Мини 3 Stereo)");
+        assert_eq!(p.device_mics.len(), 1);
+        assert_eq!(p.device_mics[0].output_id, "{id1}");
+        assert_eq!(p.device_mics[0].mic_id, "{mic1}");
+        assert_eq!(p.device_mics[0].mic_name, "Микрофон (Realtek)");
         assert_eq!(p.app_hotkeys.len(), 1);
         assert_eq!(p.app_hotkeys[0].mute_hotkey, "Ctrl+Shift+M");
         assert_eq!(p.device_hotkeys.len(), 1);
@@ -1432,6 +1564,12 @@ mod tests {
             id: "dev|1".to_string(),
             name: "Speakers | Realtek (100%)".to_string(),
         });
+        cfg.device_mics.push(DeviceMicLink {
+            output_id: "out|1%".to_string(),
+            output_name: "Headset | Pro 100%".to_string(),
+            mic_id: "mic|2%".to_string(),
+            mic_name: "Mic | USB 50%".to_string(),
+        });
         cfg.app_hotkeys.push(EntityHotkey {
             target_key: "app|main.exe".to_string(),
             label: "Player | Hi-Fi 50%".to_string(),
@@ -1445,8 +1583,35 @@ mod tests {
         let parsed = parse_ini(&ini);
         assert_eq!(parsed.cycle_devices[0].id, "dev|1");
         assert_eq!(parsed.cycle_devices[0].name, "Speakers | Realtek (100%)");
+        assert_eq!(parsed.device_mics[0].output_id, "out|1%");
+        assert_eq!(parsed.device_mics[0].output_name, "Headset | Pro 100%");
+        assert_eq!(parsed.device_mics[0].mic_id, "mic|2%");
+        assert_eq!(parsed.device_mics[0].mic_name, "Mic | USB 50%");
         assert_eq!(parsed.app_hotkeys[0].target_key, "app|main.exe");
         assert_eq!(parsed.app_hotkeys[0].label, "Player | Hi-Fi 50%");
+    }
+
+    #[test]
+    fn parse_ini_migrates_pr2_cycle_device_mic_and_preserves_empty_id() {
+        let ini = "\
+cycle_device_1={id-1} | Headset | {mic-1} | USB Mic\n\
+cycle_device_2= | Динамики\n\
+device_mic_1={id-1} | Headset | {mic-override} | Studio Mic\n";
+        let cfg = parse_ini(ini);
+        assert_eq!(cfg.cycle_devices.len(), 2);
+        assert_eq!(cfg.cycle_devices[1].id, "");
+        assert_eq!(cfg.cycle_devices[1].name, "Динамики");
+        // Explicit device_mic_N takes priority over migrated PR #2 cycle_device_N.
+        assert_eq!(cfg.device_mics.len(), 1);
+        assert_eq!(cfg.device_mics[0].mic_id, "{mic-override}");
+        assert_eq!(cfg.device_mics[0].mic_name, "Studio Mic");
+
+        let ini_migrate_only = "cycle_device_1={id-a} | Phones | {mic-a} | Boom Mic\n";
+        let cfg2 = parse_ini(ini_migrate_only);
+        assert_eq!(cfg2.device_mics.len(), 1);
+        assert_eq!(cfg2.device_mics[0].output_id, "{id-a}");
+        assert_eq!(cfg2.device_mics[0].mic_id, "{mic-a}");
+        assert_eq!(cfg2.device_mics[0].mic_name, "Boom Mic");
     }
 
     #[test]

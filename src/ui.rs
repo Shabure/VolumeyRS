@@ -1349,6 +1349,7 @@ struct AppState {
     devices: Vec<AudioDevice>,
     sessions: Vec<AudioSession>,
     selected_dev_id: Option<String>,
+    last_synced_output_id: Option<String>,
     default_vol: u32,
     default_muted: bool,
     master_vol: u32,
@@ -1404,6 +1405,26 @@ pub(crate) fn atten_factor_needs_sync(
     }
     let tol = (cur.min(nf) * 0.02).clamp(0.0002, 0.005);
     (nf - cur).abs() >= tol
+}
+
+pub(crate) fn format_switch_osd(
+    dev_name: &str,
+    mic_res: &audio::MicSyncResult,
+    lang: AppLang,
+) -> String {
+    match mic_res {
+        audio::MicSyncResult::Switched(mic) => format!("{dev_name} + {mic}"),
+        audio::MicSyncResult::OfflineOrFailed { .. } => {
+            if lang == AppLang::En {
+                format!("{dev_name} (mic offline)")
+            } else {
+                format!("{dev_name} (мик. отключен)")
+            }
+        }
+        audio::MicSyncResult::NotLinked | audio::MicSyncResult::AlreadyDefault(_) => {
+            dev_name.to_string()
+        }
+    }
 }
 
 pub fn format_tray_tooltip(dev_name: &str, vol: u32, muted: bool, lang: AppLang) -> String {
@@ -3911,18 +3932,22 @@ impl AppState {
             if let Some(dev_id) = dev_ids.get(cmd - CMD_DEV_BASE).cloned() {
                 let mut switch_err = false;
                 if self.cfg.auto_switch_on_device_select {
-                    if let Err(e) = audio::set_default_device(&dev_id) {
-                        crate::config::append_log(&format!("[ERROR] set_default_device {dev_id}: 0x{e:08X}"));
-                        switch_err = true;
-                    } else {
-                        self.selected_dev_id = Some(dev_id.clone());
-                        let dname = self
-                            .devices
-                            .iter()
-                            .find(|d| eq_dev_id(&d.id, &dev_id))
-                            .map(|d| d.name.clone())
-                            .unwrap_or_else(|| dev_id.clone());
-                        self.show_osd(&dname);
+                    match audio::switch_output_and_linked_mic(&dev_id, &self.cfg.device_mics) {
+                        Ok(mic_res) => {
+                            self.last_synced_output_id = Some(dev_id.clone());
+                            self.selected_dev_id = Some(dev_id.clone());
+                            let dname = self
+                                .devices
+                                .iter()
+                                .find(|d| eq_dev_id(&d.id, &dev_id))
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| dev_id.clone());
+                            self.show_osd(&format_switch_osd(&dname, &mic_res, self.cfg.language));
+                        }
+                        Err(e) => {
+                            crate::config::append_log(&format!("[ERROR] set_default_device {dev_id}: 0x{e:08X}"));
+                            switch_err = true;
+                        }
                     }
                 } else {
                     self.selected_dev_id = Some(dev_id.clone());
@@ -3935,11 +3960,12 @@ impl AppState {
             return None;
         }
         match cmd {
-            CMD_CYCLE_DEV => match audio::cycle_device(&self.cfg.cycle_devices) {
-                Ok(d) => {
+            CMD_CYCLE_DEV => match audio::cycle_device_with_mic(&self.cfg.cycle_devices, &self.cfg.device_mics) {
+                Ok((d, mic_res)) => {
+                    self.last_synced_output_id = Some(d.id.clone());
                     self.selected_dev_id = Some(d.id);
                     self.sync_popup_after_device_switch();
-                    self.show_osd(&d.name);
+                    self.show_osd(&format_switch_osd(&d.name, &mic_res, self.cfg.language));
                 }
                 Err(e) => {
                     crate::config::append_log(&format!("[ERROR] cycle_device: {e}"));
@@ -4008,11 +4034,12 @@ impl AppState {
     fn handle_hotkey(&mut self, id: i32) {
         let step = self.cfg.volume_step as i32;
         if id == HK_CYCLE_DEVICES {
-            match audio::cycle_device(&self.cfg.cycle_devices) {
-                Ok(d) => {
+            match audio::cycle_device_with_mic(&self.cfg.cycle_devices, &self.cfg.device_mics) {
+                Ok((d, mic_res)) => {
+                    self.last_synced_output_id = Some(d.id.clone());
                     self.selected_dev_id = Some(d.id);
                     self.sync_popup_after_device_switch();
-                    self.show_osd(&d.name);
+                    self.show_osd(&format_switch_osd(&d.name, &mic_res, self.cfg.language));
                 }
                 Err(e) => crate::config::append_log(&format!("[ERROR] cycle hotkey: {e}")),
             }
@@ -4272,11 +4299,12 @@ impl AppState {
                 let off = (id - HK_DEV_BASE) % 4;
                 if let Some(h) = self.cfg.device_hotkeys.get(idx).cloned() {
                     match off {
-                        0 => match audio::set_default_device(&h.target_key) {
-                            Ok(()) => {
+                        0 => match audio::switch_output_and_linked_mic(&h.target_key, &self.cfg.device_mics) {
+                            Ok(mic_res) => {
+                                self.last_synced_output_id = Some(h.target_key.clone());
                                 self.selected_dev_id = Some(h.target_key);
                                 self.sync_popup_after_device_switch();
-                                self.show_osd(&h.label);
+                                self.show_osd(&format_switch_osd(&h.label, &mic_res, self.cfg.language));
                             }
                             Err(e) => crate::config::append_log(&format!("[ERROR] dev hotkey set_default_device {}: 0x{e:08X}", h.label)),
                         },
@@ -5203,6 +5231,31 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                         st.selected_dev_id = None;
                     }
                     st.refresh_audio(vis);
+                    if mask & AUDIO_EV_DEFAULT != 0 {
+                        let def_now = st
+                            .devices
+                            .iter()
+                            .find(|d| d.is_default)
+                            .map(|d| (d.id.clone(), d.name.clone()));
+                        if let Some((new_id, new_name)) = def_now {
+                            let changed = st
+                                .last_synced_output_id
+                                .as_deref()
+                                .map(|prev| !eq_dev_id(prev, &new_id))
+                                .unwrap_or(true);
+                            st.last_synced_output_id = Some(new_id.clone());
+                            if changed && st.cfg.sync_mic_on_external_switch {
+                                let mic_res = audio::sync_linked_mic(&new_id, &st.cfg.device_mics);
+                                if matches!(
+                                    mic_res,
+                                    audio::MicSyncResult::Switched(_)
+                                        | audio::MicSyncResult::OfflineOrFailed { .. }
+                                ) {
+                                    st.show_osd(&format_switch_osd(&new_name, &mic_res, st.cfg.language));
+                                }
+                            }
+                        }
+                    }
                     if mask & AUDIO_EV_DEFAULT != 0 && vis {
                         let bind_id = if st.agc_state.active && !st.agc_state.device_id.is_empty() {
                             Some(st.agc_state.device_id.clone())
@@ -5882,20 +5935,38 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         }
                         HitKind::DevicePill(id) => {
                             let mut switch_err = false;
+                            let mut mic_osd: Option<String> = None;
                             if st.cfg.auto_switch_on_device_select {
-                                if let Err(e) = audio::set_default_device(&id) {
-                                    crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
-                                    switch_err = true;
-                                } else {
-                                    st.selected_dev_id = Some(id.clone());
-                                    if let Some(ref mut watcher) = st.audio_watcher {
-                                        watcher.rebind_endpoint();
-                                        let bind_id = if st.agc_state.active {
-                                            st.agc_state.device_id.as_str()
-                                        } else {
-                                            id.as_str()
-                                        };
-                                        watcher.rebind_sessions(Some(bind_id));
+                                match audio::switch_output_and_linked_mic(&id, &st.cfg.device_mics) {
+                                    Ok(mic_res) => {
+                                        st.last_synced_output_id = Some(id.clone());
+                                        st.selected_dev_id = Some(id.clone());
+                                        if matches!(
+                                            mic_res,
+                                            audio::MicSyncResult::Switched(_)
+                                                | audio::MicSyncResult::OfflineOrFailed { .. }
+                                        ) {
+                                            let dname = st
+                                                .devices
+                                                .iter()
+                                                .find(|d| eq_dev_id(&d.id, &id))
+                                                .map(|d| d.name.clone())
+                                                .unwrap_or_else(|| id.clone());
+                                            mic_osd = Some(format_switch_osd(&dname, &mic_res, st.cfg.language));
+                                        }
+                                        if let Some(ref mut watcher) = st.audio_watcher {
+                                            watcher.rebind_endpoint();
+                                            let bind_id = if st.agc_state.active {
+                                                st.agc_state.device_id.as_str()
+                                            } else {
+                                                id.as_str()
+                                            };
+                                            watcher.rebind_sessions(Some(bind_id));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
+                                        switch_err = true;
                                     }
                                 }
                             } else {
@@ -5913,6 +5984,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                             st.resize_popup_for_content();
                             if switch_err {
                                 st.show_osd_force(if st.cfg.language == AppLang::En { "Failed to switch device" } else { "Не удалось переключить устройство" });
+                            } else if let Some(txt) = mic_osd {
+                                st.show_osd(&txt);
                             }
                         }
                         HitKind::MasterMute => {
@@ -6265,6 +6338,7 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             devices: Vec::new(),
             sessions: Vec::new(),
             selected_dev_id: None,
+            last_synced_output_id: None,
             default_vol: 0,
             default_muted: false,
             master_vol: 0,
@@ -6303,6 +6377,11 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
         STATE = Box::into_raw(boxed);
         let st = &mut *STATE;
         st.refresh_audio(false);
+        st.last_synced_output_id = st
+            .devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.id.clone());
         st.update_tray_icon(true);
         st.register_hotkeys();
         crate::config::append_log(&format!(
@@ -6562,5 +6641,37 @@ mod tests {
 
         assert_eq!(scrub_threshold_px(1.0), 4);
         assert_eq!(scrub_threshold_px(1.5), 6);
+    }
+
+    #[test]
+    fn format_switch_osd_formats_linked_and_offline_mics() {
+        assert_eq!(
+            format_switch_osd("Headset", &audio::MicSyncResult::NotLinked, AppLang::Ru),
+            "Headset"
+        );
+        assert_eq!(
+            format_switch_osd("Headset", &audio::MicSyncResult::AlreadyDefault("USB Mic".into()), AppLang::Ru),
+            "Headset"
+        );
+        assert_eq!(
+            format_switch_osd("Headset", &audio::MicSyncResult::Switched("USB Mic".into()), AppLang::Ru),
+            "Headset + USB Mic"
+        );
+        assert_eq!(
+            format_switch_osd(
+                "Headset",
+                &audio::MicSyncResult::OfflineOrFailed { mic_name: "USB Mic".into(), hr: 0 },
+                AppLang::Ru
+            ),
+            "Headset (мик. отключен)"
+        );
+        assert_eq!(
+            format_switch_osd(
+                "Headset",
+                &audio::MicSyncResult::OfflineOrFailed { mic_name: "USB Mic".into(), hr: 0 },
+                AppLang::En
+            ),
+            "Headset (mic offline)"
+        );
     }
 }

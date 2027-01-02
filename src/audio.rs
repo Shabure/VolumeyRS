@@ -1,5 +1,5 @@
 use crate::agc::{KWeightFilter, LufsWindow};
-use crate::config::{AppConfig, CycleDeviceEntry};
+use crate::config::{AppConfig, CycleDeviceEntry, DeviceMicLink};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -40,6 +40,7 @@ const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const COINIT_MULTITHREADED: u32 = 0x0;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 const E_RENDER: i32 = 0;
+const E_CAPTURE: i32 = 1;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 const STGM_READ: u32 = 0;
 const VT_UI4: u16 = 19;
@@ -454,15 +455,19 @@ pub fn clear_pid_exe_cache() {
     PID_EXE_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
-unsafe fn get_default_endpoint(en: &ComPtr) -> Result<ComPtr, i32> {
+unsafe fn get_default_endpoint_for_flow(en: &ComPtr, flow: i32, role: i32) -> Result<ComPtr, i32> {
     type FnGetDef = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32;
     let func: FnGetDef = std::mem::transmute(en.vtbl(4));
     let mut raw: *mut c_void = ptr::null_mut();
-    let hr = func(en.0, E_RENDER, 0, &mut raw);
+    let hr = func(en.0, flow, role, &mut raw);
     if hr < 0 {
         return Err(hr);
     }
     ComPtr::from_raw(raw).ok_or(-1)
+}
+
+unsafe fn get_default_endpoint(en: &ComPtr) -> Result<ComPtr, i32> {
+    get_default_endpoint_for_flow(en, E_RENDER, 0)
 }
 
 unsafe fn get_endpoint_by_id(en: &ComPtr, device_id: &str) -> Result<ComPtr, i32> {
@@ -1836,9 +1841,13 @@ impl DragCache {
     }
 }
 
-pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
+fn list_devices_by_flow(flow: i32) -> Result<Vec<AudioDevice>, i32> {
     with_enumerator(|en| {
-        let def_id = unsafe { get_default_endpoint(en).and_then(|d| device_id(&d)).unwrap_or_default() };
+        let def_id = unsafe {
+            get_default_endpoint_for_flow(en, flow, 0)
+                .and_then(|d| device_id(&d))
+                .unwrap_or_default()
+        };
         type FnEnum = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
         type FnCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
         type FnItem = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
@@ -1847,7 +1856,7 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
         unsafe {
             let enum_fn: FnEnum = std::mem::transmute(en.vtbl(3));
             let mut col_raw: *mut c_void = ptr::null_mut();
-            let hr = enum_fn(en.0, E_RENDER, DEVICE_STATE_ACTIVE, &mut col_raw);
+            let hr = enum_fn(en.0, flow, DEVICE_STATE_ACTIVE, &mut col_raw);
             if hr < 0 {
                 return Err(hr);
             }
@@ -1870,7 +1879,11 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
                 };
                 let Ok(id) = device_id(&dev) else { continue };
                 let (name, icon_path, form_factor) = device_properties(&dev);
-                let glyph = classify_device_glyph_ex(&name, form_factor, &icon_path);
+                let glyph = if flow == E_CAPTURE {
+                    0xE720
+                } else {
+                    classify_device_glyph_ex(&name, form_factor, &icon_path)
+                };
                 let (vol, muted) = activate_endpoint_volume(&dev)
                     .map(|ep| endpoint_get_vol_mute(&ep))
                     .unwrap_or((0, false));
@@ -1888,6 +1901,123 @@ pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
         }
         Ok(out)
     })
+}
+
+pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
+    list_devices_by_flow(E_RENDER)
+}
+
+pub fn list_capture_devices() -> Result<Vec<AudioDevice>, i32> {
+    list_devices_by_flow(E_CAPTURE)
+}
+
+pub fn get_default_capture_device_id(role: i32) -> Option<String> {
+    with_enumerator(|en| {
+        let dev = unsafe { get_default_endpoint_for_flow(en, E_CAPTURE, role)? };
+        unsafe { device_id(&dev) }
+    })
+    .ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicSyncResult {
+    NotLinked,
+    AlreadyDefault(String),
+    Switched(String),
+    OfflineOrFailed { mic_name: String, hr: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MicSwitchPlan {
+    NotLinked,
+    AlreadyDefault(String),
+    Offline(String),
+    Switch { mic_id: String, mic_name: String },
+}
+
+pub(crate) fn plan_linked_mic_switch(
+    output_id: &str,
+    links: &[DeviceMicLink],
+    active_caps: &[AudioDevice],
+    cur_console_mic: Option<&str>,
+    cur_comm_mic: Option<&str>,
+) -> MicSwitchPlan {
+    let oid = output_id.trim();
+    let Some(link) = links
+        .iter()
+        .find(|m| m.output_id.eq_ignore_ascii_case(oid) && !m.mic_id.trim().is_empty())
+    else {
+        return MicSwitchPlan::NotLinked;
+    };
+    let Some(cap) = active_caps
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(link.mic_id.trim()))
+    else {
+        let fallback = if link.mic_name.trim().is_empty() {
+            link.mic_id.clone()
+        } else {
+            link.mic_name.clone()
+        };
+        return MicSwitchPlan::Offline(fallback);
+    };
+    let already_console = cur_console_mic
+        .map(|c| c.eq_ignore_ascii_case(&cap.id))
+        .unwrap_or(false);
+    let already_comm = cur_comm_mic
+        .map(|c| c.eq_ignore_ascii_case(&cap.id))
+        .unwrap_or(false);
+    if already_console && already_comm {
+        MicSwitchPlan::AlreadyDefault(cap.name.clone())
+    } else {
+        MicSwitchPlan::Switch {
+            mic_id: cap.id.clone(),
+            mic_name: cap.name.clone(),
+        }
+    }
+}
+
+pub fn sync_linked_mic(output_id: &str, links: &[DeviceMicLink]) -> MicSyncResult {
+    let oid = output_id.trim();
+    if !links
+        .iter()
+        .any(|m| m.output_id.eq_ignore_ascii_case(oid) && !m.mic_id.trim().is_empty())
+    {
+        return MicSyncResult::NotLinked;
+    }
+    let active_caps = list_capture_devices().unwrap_or_default();
+    let cur_console = get_default_capture_device_id(0);
+    let cur_comm = get_default_capture_device_id(2);
+    match plan_linked_mic_switch(
+        oid,
+        links,
+        &active_caps,
+        cur_console.as_deref(),
+        cur_comm.as_deref(),
+    ) {
+        MicSwitchPlan::NotLinked => MicSyncResult::NotLinked,
+        MicSwitchPlan::AlreadyDefault(name) => MicSyncResult::AlreadyDefault(name),
+        MicSwitchPlan::Offline(mic_name) => {
+            crate::config::append_log(&format!("[WARN] linked mic offline for {oid}: {mic_name}"));
+            MicSyncResult::OfflineOrFailed { mic_name, hr: 0 }
+        }
+        MicSwitchPlan::Switch { mic_id, mic_name } => match set_default_device(&mic_id) {
+            Ok(()) => MicSyncResult::Switched(mic_name),
+            Err(hr) => {
+                crate::config::append_log(&format!(
+                    "[WARN] linked mic switch ({mic_name} / {mic_id}) failed HRESULT=0x{hr:08X}"
+                ));
+                MicSyncResult::OfflineOrFailed { mic_name, hr }
+            }
+        },
+    }
+}
+
+pub fn switch_output_and_linked_mic(
+    output_id: &str,
+    links: &[DeviceMicLink],
+) -> Result<MicSyncResult, i32> {
+    set_default_device(output_id)?;
+    Ok(sync_linked_mic(output_id, links))
 }
 
 pub fn set_default_device(dev_id: &str) -> Result<(), i32> {
@@ -1960,17 +2090,25 @@ pub(crate) fn select_next_cycle_device<'a>(
     Some(pool[next_idx])
 }
 
-pub fn cycle_device(configured: &[CycleDeviceEntry]) -> Result<AudioDevice, String> {
+pub fn cycle_device_with_mic(
+    configured: &[CycleDeviceEntry],
+    links: &[DeviceMicLink],
+) -> Result<(AudioDevice, MicSyncResult), String> {
     let active = list_playback_devices().map_err(|e| format!("list devices HRESULT=0x{e:08X}"))?;
     let next = select_next_cycle_device(&active, configured)
         .ok_or_else(|| "no active playback devices".to_string())?
         .clone();
     if active.len() < 2 {
-        return Ok(next);
+        return Ok((next, MicSyncResult::NotLinked));
     }
-    set_default_device(&next.id)
+    let mic_res = switch_output_and_linked_mic(&next.id, links)
         .map_err(|e| format!("SetDefaultEndpoint failed HRESULT=0x{e:08X}"))?;
-    Ok(next)
+    Ok((next, mic_res))
+}
+
+#[allow(dead_code)]
+pub fn cycle_device(configured: &[CycleDeviceEntry]) -> Result<AudioDevice, String> {
+    cycle_device_with_mic(configured, &[]).map(|(d, _)| d)
 }
 
 pub fn get_master_volume_mute(dev_id_opt: Option<&str>) -> Result<(u32, bool), i32> {
@@ -3318,6 +3456,53 @@ mod tests {
         assert_eq!(
             pick_authoritative_session_mute(&[(false, 20, false), (false, 70, true)]),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn plan_linked_mic_switch_handles_active_already_default_offline_and_unbound() {
+        let cap = AudioDevice {
+            id: "{mic-usb}".to_string(),
+            name: "USB Mic".to_string(),
+            volume: 80,
+            muted: false,
+            is_default: false,
+            glyph: 0xE720,
+            icon_path: String::new(),
+            form_factor: 0,
+        };
+        let links = vec![
+            DeviceMicLink {
+                output_id: "{out-hs}".to_string(),
+                output_name: "Headset".to_string(),
+                mic_id: "{MIC-USB}".to_string(),
+                mic_name: "Saved USB Mic".to_string(),
+            },
+            DeviceMicLink {
+                output_id: "{out-off}".to_string(),
+                output_name: "Speakers".to_string(),
+                mic_id: "{mic-gone}".to_string(),
+                mic_name: "Old Mic".to_string(),
+            },
+        ];
+        assert_eq!(
+            plan_linked_mic_switch("{out-other}", &links, &[cap.clone()], None, None),
+            MicSwitchPlan::NotLinked
+        );
+        assert_eq!(
+            plan_linked_mic_switch("{OUT-HS}", &links, &[cap.clone()], Some("{mic-other}"), Some("{mic-usb}")),
+            MicSwitchPlan::Switch {
+                mic_id: "{mic-usb}".to_string(),
+                mic_name: "USB Mic".to_string(),
+            }
+        );
+        assert_eq!(
+            plan_linked_mic_switch("{out-hs}", &links, &[cap.clone()], Some("{MIC-USB}"), Some("{mic-usb}")),
+            MicSwitchPlan::AlreadyDefault("USB Mic".to_string())
+        );
+        assert_eq!(
+            plan_linked_mic_switch("{out-off}", &links, &[cap], None, None),
+            MicSwitchPlan::Offline("Old Mic".to_string())
         );
     }
 }

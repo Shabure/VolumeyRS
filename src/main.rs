@@ -108,6 +108,26 @@ fn main() {
                 }
                 return;
             }
+            "--list-mics" => {
+                if let Err(e) = audio::init_com() {
+                    safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
+                    std::process::exit(1);
+                }
+                match audio::list_capture_devices() {
+                    Ok(devs) => {
+                        for d in devs {
+                            let mark = if d.is_default { "*" } else { " " };
+                            let m = if d.muted { " [MUTED]" } else { "" };
+                            safe_out(&format!("[{mark}] {} | {} | {}%{m}", d.id, d.name, d.volume));
+                        }
+                    }
+                    Err(e) => {
+                        safe_err(&format!("[ERROR] list_capture_devices 0x{e:08X}"));
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--list-sessions" => {
                 if let Err(e) = audio::init_com() {
                     safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
@@ -135,8 +155,17 @@ fn main() {
                     std::process::exit(1);
                 }
                 let cfg = config::load_config(&config::ini_path_next_to_exe());
-                match audio::cycle_device(&cfg.cycle_devices) {
-                    Ok(d) => safe_out(&format!("[OK] Switched default device to: {} ({})", d.name, d.id)),
+                match audio::cycle_device_with_mic(&cfg.cycle_devices, &cfg.device_mics) {
+                    Ok((d, mic_res)) => {
+                        let extra = match mic_res {
+                            audio::MicSyncResult::Switched(m) => format!(" | mic={m}"),
+                            audio::MicSyncResult::OfflineOrFailed { mic_name, .. } => {
+                                format!(" | mic_offline={mic_name}")
+                            }
+                            _ => String::new(),
+                        };
+                        safe_out(&format!("[OK] Switched default device to: {} ({}){extra}", d.name, d.id));
+                    }
                     Err(e) => {
                         safe_err(&format!("[ERROR] {e}"));
                         std::process::exit(1);
@@ -153,8 +182,18 @@ fn main() {
                     safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
                     std::process::exit(1);
                 }
-                match audio::set_default_device(&args[1]) {
-                    Ok(()) => safe_out(&format!("[OK] Default device set to {}", args[1])),
+                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                match audio::switch_output_and_linked_mic(&args[1], &cfg.device_mics) {
+                    Ok(mic_res) => {
+                        let extra = match mic_res {
+                            audio::MicSyncResult::Switched(m) => format!(" | mic={m}"),
+                            audio::MicSyncResult::OfflineOrFailed { mic_name, .. } => {
+                                format!(" | mic_offline={mic_name}")
+                            }
+                            _ => String::new(),
+                        };
+                        safe_out(&format!("[OK] Default device set to {}{extra}", args[1]));
+                    }
                     Err(e) => {
                         safe_err(&format!("[ERROR] SetDefaultEndpoint 0x{e:08X}"));
                         std::process::exit(1);
@@ -170,7 +209,7 @@ fn main() {
             }
             other => {
                 safe_err(&format!("Unknown arg: {other}"));
-                safe_err("Usage: volumey-rs [--version|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
+                safe_err("Usage: volumey-rs [--version|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-mics|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
                 std::process::exit(1);
             }
         }
