@@ -13,6 +13,7 @@ use crate::gdiplus::GpCanvas;
 use crate::icons;
 use crate::settings_ui;
 use crate::theme::{apply_dwm_frame, effective_is_dark, is_light_taskbar, Palette};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -40,6 +41,7 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_HOTKEY: u32 = 0x0312;
@@ -48,6 +50,13 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_MIXER: u32 = WM_APP + 2;
 const WM_AUDIO_EVENT: u32 = WM_APP + 3;
 const WM_AUDIO_VOL_CHANGED: u32 = WM_APP + 4;
+const WM_APP_DEFERRED_REPAINT: u32 = WM_APP + 11;
+const WM_APP_DEFERRED_THEME: u32 = WM_APP + 12;
+const WM_APP_DEFERRED_DPI: u32 = WM_APP + 13;
+const WM_APP_DEFERRED_DEACTIVATE: u32 = WM_APP + 14;
+const WM_APP_DEFERRED_OSD_CLEAR: u32 = WM_APP + 15;
+const WM_APP_DEFERRED_SETTINGS_SAVED: u32 = WM_APP + 16;
+const WM_APP_DEFERRED_PREVIEW_OSD: u32 = WM_APP + 17;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const HTCLIENT: u32 = 1;
 const TME_LEAVE: u32 = 0x0000_0002;
@@ -87,6 +96,7 @@ const DT_SINGLELINE: u32 = 0x0020;
 const DT_VCENTER: u32 = 0x0004;
 const DT_END_ELLIPSIS: u32 = 0x8000;
 const DT_CENTER: u32 = 0x0001;
+const DT_NOPREFIX: u32 = 0x0000_0800;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
@@ -109,7 +119,7 @@ const VK_V: usize = 0x56;
 const VK_X: usize = 0x58;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
-const MAX_APP_HOTKEYS: usize = 130; // 100 + 130*3 = 490 < HK_DEV_BASE (500)
+pub(crate) const MAX_APP_HOTKEYS: usize = 130; // 100 + 130*3 = 490 < HK_DEV_BASE (500)
 const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
 const IDC_SIZENWSE: usize = 32642;
@@ -344,6 +354,7 @@ extern "system" {
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn GetForegroundWindow() -> *mut c_void;
     fn SetWindowPos(hwnd: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
     fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
@@ -582,13 +593,20 @@ fn set_dpi_aware() {
     }
 }
 
+struct MonitorPick {
+    target_idx: usize,
+    cur_idx: usize,
+    first: Option<(Rect, *mut c_void)>,
+    found: Option<(Rect, *mut c_void)>,
+}
+
 unsafe extern "system" fn monitor_enum_proc(
     h_mon: *mut c_void,
     _hdc: *mut c_void,
     _rc: *mut Rect,
     data: isize,
 ) -> i32 {
-    let list = &mut *(data as *mut Vec<(Rect, *mut c_void)>);
+    let pick = &mut *(data as *mut MonitorPick);
     let mut mi = MonitorInfo {
         cb_size: std::mem::size_of::<MonitorInfo>() as u32,
         rc_monitor: Rect::default(),
@@ -596,25 +614,35 @@ unsafe extern "system" fn monitor_enum_proc(
         dw_flags: 0,
     };
     if GetMonitorInfoW(h_mon, &mut mi) != 0 {
-        list.push((mi.rc_work, h_mon));
+        let pair = (mi.rc_work, h_mon);
+        if pick.first.is_none() {
+            pick.first = Some(pair);
+        }
+        if pick.cur_idx == pick.target_idx {
+            pick.found = Some(pair);
+            return 0;
+        }
+        pick.cur_idx += 1;
     }
     1
 }
 
 fn monitor_work_area_and_handle(screen_index: usize) -> (Rect, *mut c_void) {
-    let mut list: Vec<(Rect, *mut c_void)> = Vec::new();
+    let mut pick = MonitorPick {
+        target_idx: screen_index,
+        cur_idx: 0,
+        first: None,
+        found: None,
+    };
     unsafe {
         EnumDisplayMonitors(
             ptr::null_mut(),
             ptr::null(),
             monitor_enum_proc,
-            &mut list as *mut Vec<(Rect, *mut c_void)> as isize,
+            &mut pick as *mut MonitorPick as isize,
         );
     }
-    if let Some(&pair) = list.get(screen_index) {
-        return pair;
-    }
-    if let Some(&pair) = list.first() {
+    if let Some(pair) = pick.found.or(pick.first) {
         return pair;
     }
     let mut wa = Rect::default();
@@ -1148,6 +1176,7 @@ enum HitKind {
 #[derive(Clone, Copy)]
 struct AgcDisplay {
     active: bool,
+    on_selected_dev: bool,
     muted: bool,
     applied_factor: f32,
     using_loopback: bool,
@@ -1169,6 +1198,8 @@ struct FontCache {
     f_small: *mut c_void,
     f_mdl2: *mut c_void,
     f_mdl2_sm: *mut c_void,
+    osd_font: *mut c_void,
+    osd_font_px: i32,
 }
 
 impl FontCache {
@@ -1180,6 +1211,8 @@ impl FontCache {
             f_small: ptr::null_mut(),
             f_mdl2: ptr::null_mut(),
             f_mdl2_sm: ptr::null_mut(),
+            osd_font: ptr::null_mut(),
+            osd_font_px: 0,
         }
     }
 
@@ -1188,7 +1221,13 @@ impl FontCache {
         if self.dpi == eff_dpi && !self.f_body.is_null() {
             return;
         }
+        let saved_osd = self.osd_font;
+        let saved_osd_px = self.osd_font_px;
+        self.osd_font = ptr::null_mut();
+        self.osd_font_px = 0;
         self.destroy();
+        self.osd_font = saved_osd;
+        self.osd_font_px = saved_osd_px;
         let sc = |v: i32| ((v as f32) * s).round() as i32;
         unsafe {
             self.f_title = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
@@ -1200,6 +1239,21 @@ impl FontCache {
         self.dpi = eff_dpi;
     }
 
+    fn ensure_osd_font(&mut self, px_h: i32) -> *mut c_void {
+        let h = px_h.max(8);
+        if !self.osd_font.is_null() && self.osd_font_px == h {
+            return self.osd_font;
+        }
+        unsafe {
+            if !self.osd_font.is_null() {
+                DeleteObject(self.osd_font);
+            }
+            self.osd_font = CreateFontW(-h, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        }
+        self.osd_font_px = h;
+        self.osd_font
+    }
+
     fn destroy(&mut self) {
         unsafe {
             for f in [
@@ -1208,6 +1262,7 @@ impl FontCache {
                 &mut self.f_small,
                 &mut self.f_mdl2,
                 &mut self.f_mdl2_sm,
+                &mut self.osd_font,
             ] {
                 if !f.is_null() {
                     DeleteObject(*f);
@@ -1216,6 +1271,7 @@ impl FontCache {
             }
         }
         self.dpi = 0;
+        self.osd_font_px = 0;
     }
 }
 
@@ -1322,12 +1378,31 @@ unsafe fn run_shell_action(act: MenuShellAction) {
     }
 }
 
+struct PendingTrayIcon {
+    hwnd: *mut c_void,
+    force_add: bool,
+    fallback_idx: usize,
+    want_dev_key: Option<(String, String, String, u32, bool, i32)>,
+    load_dev_key: Option<(String, String, String, u32, bool, i32)>,
+    tip: [u16; 128],
+}
+
 #[derive(Default)]
 struct PendingWin32Ops {
     dwm_popup: Option<(*mut c_void, bool)>,
     dwm_osd: Option<(*mut c_void, bool)>,
     popup_pos: Option<(*mut c_void, isize, i32, i32, i32, i32, u32)>,
     osd_show: Option<(*mut c_void, i32, i32, i32, i32, u32, bool)>,
+    tray_update: Option<PendingTrayIcon>,
+}
+
+struct CachedDevIcon {
+    dev_id: String,
+    spec: String,
+    icon_path: String,
+    size_px: i32,
+    hicon: *mut c_void,
+    last_used: u64,
 }
 
 struct AppState {
@@ -1336,20 +1411,24 @@ struct AppState {
     popup_hwnd: *mut c_void,
     osd_hwnd: *mut c_void,
     icons: [*mut c_void; 6],
-    popup_dev_icons: HashMap<(String, String, String, i32), *mut c_void>,
+    popup_dev_icons: Vec<CachedDevIcon>,
     tray_dev_icon: Option<((String, String, String, u32, bool, i32), *mut c_void)>,
     light_taskbar: bool,
     dark_popup: bool,
+    last_dwm_dark_popup: Option<bool>,
+    last_dwm_dark_osd: Option<bool>,
     cached_palette: Palette,
     fonts: FontCache,
     back_buf: BackBuffer,
     last_icon_key: (String, String, String, u32, bool, bool, bool, u16),
     last_tray_tip: String,
-    taskbar_created_msg: u32,
+    last_tray_ipc_tick: u64,
     devices: Vec<AudioDevice>,
     sessions: Vec<AudioSession>,
     selected_dev_id: Option<String>,
     last_synced_output_id: Option<String>,
+    last_self_switch_tick: u64,
+    last_self_switch_id: Option<String>,
     default_vol: u32,
     default_muted: bool,
     master_vol: u32,
@@ -1361,6 +1440,9 @@ struct AppState {
     loopback_meter: Option<LoopbackMeter>,
     session_leveler: Option<SessionLeveler>,
     agc_sess_refresh_tick: u32,
+    agc_reattach_attempts: u32,
+    agc_next_reattach_tick: u64,
+    agc_stable_since_tick: u64,
     last_agc_repaint_tick: u64,
     last_agc_tick_ms: u64,
     active_edit: Option<PopupEdit>,
@@ -1382,8 +1464,20 @@ struct AppState {
     hotkey_failures: Vec<String>,
     last_deactivate_tick: u64,
     dirty_save: bool,
-    suppress_dpi_resize: bool,
     pending_win32: PendingWin32Ops,
+}
+
+pub(crate) fn should_write_unlearned_est_scalar(est_sc: f32, cur_sc: f32) -> bool {
+    (est_sc - cur_sc).abs() >= 0.002
+}
+
+pub(crate) fn agc_reattach_backoff_ms(attempt_idx: u32) -> Option<u64> {
+    const TABLE: [u64; 5] = [500, 1000, 2000, 5000, 5000];
+    if attempt_idx >= TABLE.len() as u32 {
+        None
+    } else {
+        Some(TABLE[attempt_idx as usize])
+    }
 }
 
 pub(crate) fn atten_factor_needs_sync(
@@ -1481,12 +1575,42 @@ fn eq_dev_id(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-fn eq_opt_dev_id(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn eq_opt_dev_id(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => eq_dev_id(x, y),
         (None, None) => true,
         _ => false,
     }
+}
+
+pub(crate) fn escape_menu_amp(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('&') {
+        std::borrow::Cow::Owned(s.replace('&', "&&"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+fn fmt_mute_state(muted: bool, lang: AppLang) -> &'static str {
+    match (lang, muted) {
+        (AppLang::En, true) => "Muted",
+        (AppLang::En, false) => "Unmuted",
+        (AppLang::Ru, true) => "Без звука",
+        (AppLang::Ru, false) => "Звук вкл",
+    }
+}
+
+pub(crate) unsafe fn is_theme_setting_change(lparam: isize) -> bool {
+    if lparam == 0 {
+        return true;
+    }
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    while len < 64 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+    s.eq_ignore_ascii_case("ImmersiveColorSet") || s.eq_ignore_ascii_case("WindowsThemeElement")
 }
 
 pub(crate) fn compute_resync_baseline(
@@ -1524,21 +1648,32 @@ pub(crate) fn compute_resync_baseline(
 }
 
 unsafe fn flush_pending_win32_from_state() {
-    let ops = if STATE.is_null() {
+    let Some((ops, last_pop, last_osd)) = with_state_mut(|st| {
+        (
+            std::mem::take(&mut st.pending_win32),
+            st.last_dwm_dark_popup,
+            st.last_dwm_dark_osd,
+        )
+    }) else {
         return;
-    } else {
-        let st = &mut *STATE;
-        std::mem::take(&mut st.pending_win32)
     };
+    let mut next_osd = last_osd;
     if let Some((hwnd, dark)) = ops.dwm_popup {
         if !hwnd.is_null() {
-            apply_dwm_frame(hwnd, dark);
+            if last_pop != Some(dark) {
+                let _ = with_state_mut(|st| st.last_dwm_dark_popup = Some(dark));
+                apply_dwm_frame(hwnd, dark);
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
         }
     }
     if let Some((hwnd, dark)) = ops.dwm_osd {
         if !hwnd.is_null() {
-            apply_dwm_frame(hwnd, dark);
+            if next_osd != Some(dark) {
+                next_osd = Some(dark);
+                let _ = with_state_mut(|st| st.last_dwm_dark_osd = Some(dark));
+                apply_dwm_frame(hwnd, dark);
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
         }
     }
@@ -1550,11 +1685,64 @@ unsafe fn flush_pending_win32_from_state() {
     }
     if let Some((hwnd, x, y, w, h, ms, dark)) = ops.osd_show {
         if !hwnd.is_null() {
-            apply_dwm_frame(hwnd, dark);
+            if next_osd != Some(dark) {
+                let _ = with_state_mut(|st| st.last_dwm_dark_osd = Some(dark));
+                apply_dwm_frame(hwnd, dark);
+            }
             SetWindowPos(hwnd, HWND_TOPMOST as *mut c_void, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(hwnd, ptr::null(), 0);
             KillTimer(hwnd, TIMER_OSD_HIDE);
             SetTimer(hwnd, TIMER_OSD_HIDE, ms, ptr::null_mut());
+        }
+    }
+    if let Some(t) = ops.tray_update {
+        if !t.hwnd.is_null() && !SMOKE_MODE.load(Ordering::Acquire) {
+            if let Some(key) = t.load_dev_key {
+                let (ref _dev_id, ref spec, ref icon_path, ff, muted, sm_sz) = key;
+                // Extract shell icon and render mute badge completely outside STATE borrow.
+                let base = icons::load_device_hicon(spec, icon_path, ff, sm_sz);
+                if !base.is_null() {
+                    let final_h = if muted {
+                        let ov = icons::make_muted_overlay_icon(base, sm_sz);
+                        DestroyIcon(base);
+                        ov
+                    } else {
+                        base
+                    };
+                    if !final_h.is_null() {
+                        if let Some(old_opt) = with_state_mut(|st| st.tray_dev_icon.replace((key, final_h))) {
+                            if let Some((_, old_h)) = old_opt {
+                                if !old_h.is_null() {
+                                    DestroyIcon(old_h);
+                                }
+                            }
+                        } else {
+                            DestroyIcon(final_h);
+                        }
+                    }
+                }
+            }
+            // Re-resolve live HICON from STATE after all reentrant Win32 calls to avoid freed handles.
+            if let Some(icon) = with_state_ref(|st| {
+                let dev_icon = t.want_dev_key.as_ref().and_then(|wk| {
+                    st.tray_dev_icon
+                        .as_ref()
+                        .filter(|(ck, h)| ck == wk && !h.is_null())
+                        .map(|(_, h)| *h)
+                });
+                dev_icon.unwrap_or(st.icons[t.fallback_idx.min(5)])
+            }) {
+                let nid = NotifyIconDataW::new(
+                    t.hwnd,
+                    1,
+                    NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                    WM_TRAY,
+                    icon,
+                    t.tip,
+                );
+                Shell_NotifyIconW(if t.force_add { NIM_ADD } else { NIM_MODIFY }, &nid);
+                let _ = with_state_mut(|st| st.last_tray_ipc_tick = GetTickCount64());
+            }
         }
     }
 }
@@ -1579,7 +1767,70 @@ pub(crate) fn compute_popup_min_logical_height(
     (base + dev_rows * 40 + agc_h).max(MIN_WIN_HEIGHT)
 }
 
-static mut STATE: *mut AppState = ptr::null_mut();
+thread_local! {
+    static STATE: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
+    static STATE_TRAY_HWND: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    static STATE_TASKBAR_MSG: Cell<u32> = const { Cell::new(0) };
+    static STATE_SUPPRESS_DPI: Cell<bool> = const { Cell::new(false) };
+    static STATE_DEFERRED_POPUP_DPI: Cell<Option<Rect>> = const { Cell::new(None) };
+    static STATE_DEFERRED_SAVE_CFG: RefCell<Option<AppConfig>> = const { RefCell::new(None) };
+    static STATE_DEFERRED_PREVIEW_CFG: RefCell<Option<AppConfig>> = const { RefCell::new(None) };
+}
+
+fn state_is_borrowed() -> bool {
+    STATE.with(|c| c.try_borrow_mut().is_err())
+}
+
+fn state_is_none() -> bool {
+    STATE.with(|c| c.try_borrow().map(|g| g.is_none()).unwrap_or(false))
+}
+
+fn with_state_mut<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_deref_mut().map(f)))
+}
+
+fn with_state_ref<R>(f: impl FnOnce(&AppState) -> R) -> Option<R> {
+    STATE.with(|c| c.try_borrow().ok().and_then(|g| g.as_deref().map(f)))
+}
+
+unsafe fn apply_theme_change_from_state() {
+    let applied = with_state_mut(|st| {
+        let new_lt = is_light_taskbar();
+        let new_dark = effective_is_dark(st.cfg.theme_mode);
+        if new_lt != st.light_taskbar {
+            st.light_taskbar = new_lt;
+            st.last_icon_key = (String::new(), String::new(), String::new(), 0, false, false, !new_lt, 0);
+            st.last_tray_tip.clear();
+            destroy_volume_icons(&mut st.icons);
+            st.icons = build_volume_icons(new_lt);
+            st.clear_dev_icon_cache();
+            st.update_tray_icon(false);
+        }
+        let new_pal = Palette::for_mode(new_dark);
+        let pal_changed = new_pal != st.cached_palette;
+        st.cached_palette = new_pal;
+        if new_dark != st.dark_popup {
+            st.dark_popup = new_dark;
+            if !st.popup_hwnd.is_null() {
+                st.pending_win32.dwm_popup = Some((st.popup_hwnd, new_dark));
+            }
+            if !st.osd_hwnd.is_null() {
+                st.pending_win32.dwm_osd = Some((st.osd_hwnd, new_dark));
+            }
+        } else if pal_changed {
+            if !st.popup_hwnd.is_null() {
+                InvalidateRect(st.popup_hwnd, ptr::null(), 0);
+            }
+            if !st.osd_hwnd.is_null() {
+                InvalidateRect(st.osd_hwnd, ptr::null(), 0);
+            }
+        }
+    });
+    if applied.is_some() {
+        flush_pending_win32_from_state();
+    }
+}
+
 static SMOKE_MODE: AtomicBool = AtomicBool::new(false);
 
 fn draw_glyph(hdc: *mut c_void, font_mdl2: *mut c_void, prev_font: *mut c_void, glyph: u16, mut rc: Rect, col: u32) {
@@ -1596,7 +1847,7 @@ fn draw_text_line(hdc: *mut c_void, text: &str, mut rc: Rect, col: u32, fmt: u32
     unsafe {
         SetTextColor(hdc, col);
         let w = wide(text);
-        DrawTextW(hdc, w.as_ptr(), (w.len() as i32) - 1, &mut rc, fmt | DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(hdc, w.as_ptr(), (w.len() as i32) - 1, &mut rc, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
 }
 
@@ -1732,13 +1983,14 @@ fn render_popup_surface(
     active_edit: Option<&PopupEdit>,
     active_scrub: Option<&EditTarget>,
     fonts: &FontCache,
+    hits: &mut Vec<HitRect>,
     icon_lookup: &mut dyn FnMut(&str) -> *mut c_void,
     dev_icon_lookup: &mut dyn FnMut(&AudioDevice) -> *mut c_void,
-) -> (Vec<HitRect>, i32, Rect) {
+) -> (i32, Rect) {
     let sc = |v: i32| ((v as f32) * s).round() as i32;
     let is_en = cfg.language == AppLang::En;
     let t = |ru: &'static str, en: &'static str| if is_en { en } else { ru };
-    let mut hits = Vec::new();
+    hits.clear();
 
     unsafe {
         SetBkMode(hdc, TRANSPARENT_BK);
@@ -2068,9 +2320,9 @@ fn render_popup_surface(
         };
 
         if !cfg.device_view_at_bottom {
-            y = draw_devices(&mut hits, y);
+            y = draw_devices(hits, y);
         }
-        y = draw_master(&mut hits, y);
+        y = draw_master(hits, y);
 
         if agc.active {
             let compact = is_agc_compact(w, s);
@@ -2402,15 +2654,16 @@ fn render_popup_surface(
         let max_scroll = (total_sess_h - view_h).max(0);
         let clamped_scroll = scroll_y.clamp(0, max_scroll);
 
-        // Expand GDI clip rect slightly so right/bottom card strokes are never shaved off by exclusive clip bounds.
+        // Expand GDI and GDI+ clip rect slightly so right/bottom card strokes are never shaved off by exclusive clip bounds.
         let saved = SaveDC(hdc);
-        IntersectClipRect(
-            hdc,
-            (clip_rc.left - sc(2)).max(1),
-            (clip_rc.top - sc(1)).max(1),
-            (clip_rc.right + sc(2)).min(w - 1),
-            (clip_rc.bottom + sc(2)).min(h - 1),
-        );
+        let cx = (clip_rc.left - sc(2)).max(1);
+        let cy = (clip_rc.top - sc(1)).max(1);
+        let cx2 = (clip_rc.right + sc(2)).min(w - 1);
+        let cy2 = (clip_rc.bottom + sc(2)).min(h - 1);
+        IntersectClipRect(hdc, cx, cy, cx2, cy2);
+        if let Some(ref g) = gp {
+            g.set_clip_rect(cx, cy, cx2 - cx, cy2 - cy);
+        }
 
         let mut sy = clip_rc.top - clamped_scroll;
         if sessions.is_empty() {
@@ -2548,7 +2801,7 @@ fn render_popup_surface(
                 }
                 SelectObject(hdc, f_body);
 
-                let live_fac = if agc.active && sess.active {
+                let live_fac = if agc.active && agc.on_selected_dev && sess.active {
                     Some(agc.applied_factor)
                 } else {
                     None
@@ -2567,6 +2820,9 @@ fn render_popup_surface(
             sy += row_h + row_gap;
         }
         RestoreDC(hdc, saved);
+        if let Some(ref g) = gp {
+            g.reset_clip();
+        }
 
         if max_scroll > 0 {
             let track_rc = Rect {
@@ -2597,7 +2853,7 @@ fn render_popup_surface(
         }
 
         if cfg.device_view_at_bottom {
-            let _ = draw_devices(&mut hits, clip_rc.bottom + sc(10));
+            let _ = draw_devices(hits, clip_rc.bottom + sc(10));
         }
 
         // Subtle bottom-right resize grip cue.
@@ -2610,7 +2866,7 @@ fn render_popup_surface(
 
         drop(gp);
         SelectObject(hdc, f_old);
-        (hits, max_scroll, clip_rc)
+        (max_scroll, clip_rc)
     }
 }
 
@@ -2710,6 +2966,7 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
         fc.ensure(96, 1.0);
         let agc_disp = AgcDisplay {
             active: true,
+            on_selected_dev: true,
             muted: false,
             applied_factor: 0.52,
             using_loopback: true,
@@ -2724,14 +2981,15 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
             preset: Some(AgcPreset::Medium),
         };
         // Resolve the exact hit index for "Системные звуки" row instead of hardcoding a stale index.
-        let (probe_hits, _, _) = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, None, None, &[], &agc_disp, None, None, &fc, &mut null_icon, &mut dev_icon,
+        let mut probe_hits = Vec::new();
+        let _ = render_popup_surface(
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, None, None, &[], &agc_disp, None, None, &fc, &mut probe_hits, &mut null_icon, &mut dev_icon,
         );
         let sys_hover = probe_hits
             .iter()
             .position(|hr| matches!(&hr.kind, HitKind::SessionMute(k) if k == "sys"));
         let _ = render_popup_surface(
-            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, sys_hover, None, &[], &agc_disp, None, None, &fc, &mut null_icon, &mut dev_icon,
+            dc, w, h, 1.0, &cfg, &pal, &devices, Some("dev1"), 68, false, &sessions, 0, sys_hover, None, &[], &agc_disp, None, None, &fc, &mut probe_hits, &mut null_icon, &mut dev_icon,
         );
         fc.destroy();
         if !ico_spk.is_null() { DestroyIcon(ico_spk); }
@@ -2770,9 +3028,9 @@ pub fn render_preview_bmp(path: &str, dark: bool) -> Result<(), String> {
 
 impl AppState {
     fn clear_dev_icon_cache(&mut self) {
-        for (_, h) in self.popup_dev_icons.drain() {
-            if !h.is_null() {
-                unsafe { DestroyIcon(h) };
+        for c in self.popup_dev_icons.drain(..) {
+            if !c.hicon.is_null() {
+                unsafe { DestroyIcon(c.hicon) };
             }
         }
         if let Some((_, h)) = self.tray_dev_icon.take() {
@@ -2782,23 +3040,69 @@ impl AppState {
         }
     }
 
-    fn load_popup_dev_icon(&mut self, dev: &AudioDevice, size_px: i32) -> *mut c_void {
-        let spec = self.cfg.get_device_icon_spec(&dev.id).to_string();
-        let sz = size_px.max(16);
-        let key = (dev.id.clone(), spec.clone(), dev.icon_path.clone(), sz);
-        if let Some(&h) = self.popup_dev_icons.get(&key) {
-            return h;
+    fn insert_popup_dev_icon(&mut self, dev_id: String, spec: String, icon_path: String, size_px: i32, hicon: *mut c_void, now: u64) {
+        if let Some(pos) = self.popup_dev_icons.iter().position(|c| {
+            eq_dev_id(&c.dev_id, &dev_id) && c.spec == spec && c.icon_path == icon_path && c.size_px == size_px
+        }) {
+            self.popup_dev_icons[pos].last_used = now;
+            if !hicon.is_null() && hicon != self.popup_dev_icons[pos].hicon {
+                unsafe { DestroyIcon(hicon) };
+            }
+            return;
         }
         if self.popup_dev_icons.len() >= MAX_ICON_CACHE {
-            for (_, old_h) in self.popup_dev_icons.drain() {
-                if !old_h.is_null() {
-                    unsafe { DestroyIcon(old_h) };
+            if let Some((min_idx, _)) = self
+                .popup_dev_icons
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.last_used)
+            {
+                let old = self.popup_dev_icons.swap_remove(min_idx);
+                if !old.hicon.is_null() {
+                    unsafe { DestroyIcon(old.hicon) };
                 }
             }
         }
-        let h = icons::load_device_hicon(&spec, &dev.icon_path, dev.form_factor, sz);
-        self.popup_dev_icons.insert(key, h);
-        h
+        self.popup_dev_icons.push(CachedDevIcon {
+            dev_id,
+            spec,
+            icon_path,
+            size_px,
+            hicon,
+            last_used: now,
+        });
+    }
+
+    fn insert_app_icon(&mut self, exe_path: String, icon: *mut c_void, now: u64) {
+        if let Some(&(existing, ts)) = self.app_icons.get(&exe_path) {
+            if !existing.is_null() || now.saturating_sub(ts) < 10_000 {
+                if !icon.is_null() && icon != existing {
+                    unsafe { DestroyIcon(icon) };
+                }
+                if let Some(entry) = self.app_icons.get_mut(&exe_path) {
+                    entry.1 = now;
+                }
+                return;
+            }
+            if !existing.is_null() {
+                unsafe { DestroyIcon(existing) };
+            }
+        }
+        if self.app_icons.len() >= MAX_ICON_CACHE {
+            if let Some(victim_k) = self
+                .app_icons
+                .iter()
+                .min_by_key(|(_, &(_, ts))| ts)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some((old_h, _)) = self.app_icons.remove(&victim_k) {
+                    if !old_h.is_null() {
+                        unsafe { DestroyIcon(old_h) };
+                    }
+                }
+            }
+        }
+        self.app_icons.insert(exe_path, (icon, now));
     }
 
     fn apply_session_display_vols(&mut self) {
@@ -2949,10 +3253,14 @@ impl AppState {
         }
     }
 
-    fn disable_agc(&mut self, restore: bool) {
+    fn disable_agc(&mut self, restore: bool, join_loopback: bool) {
         unsafe { KillTimer(self.tray_hwnd, TIMER_AGC) };
         if let Some(mut lm) = self.loopback_meter.take() {
-            lm.stop_nonblocking();
+            if join_loopback {
+                lm.stop_and_join();
+            } else {
+                lm.stop_nonblocking();
+            }
         }
         self.agc_factor_bits.store(1.0f32.to_bits(), Ordering::Release);
         if let Some(mut lvl) = self.session_leveler.take() {
@@ -2962,29 +3270,35 @@ impl AppState {
         }
         if restore && self.agc_state.active && self.agc_state.boost_applied {
             if let Some(h) = self.agc_handle.take() {
-                if self.cfg.volume_limit_enabled {
-                    let ceiling = (self.cfg.volume_limit.clamp(0, 100) as f32) / 100.0;
-                    if self.agc_state.base_scalar > ceiling {
-                        let _ = h.set_vol_scalar(ceiling);
+                let external_master_edit = h
+                    .get_vol_db_scalar_mute()
+                    .map(|(_, cur_sc, _)| (cur_sc - self.agc_state.last_applied_scalar).abs() > 0.015)
+                    .unwrap_or(false);
+                if !external_master_edit {
+                    if self.cfg.volume_limit_enabled {
+                        let ceiling = (self.cfg.volume_limit.clamp(0, 100) as f32) / 100.0;
+                        if self.agc_state.base_scalar > ceiling {
+                            let _ = h.set_vol_scalar(ceiling);
+                        } else {
+                            let _ = h.set_vol_db(self.agc_state.base_db);
+                        }
                     } else {
                         let _ = h.set_vol_db(self.agc_state.base_db);
                     }
-                } else {
-                    let _ = h.set_vol_db(self.agc_state.base_db);
+                    let restored_vol = if self.cfg.volume_limit_enabled {
+                        ((self.agc_state.base_scalar * 100.0).round() as u32).min(self.cfg.volume_limit.clamp(0, 100))
+                    } else {
+                        (self.agc_state.base_scalar * 100.0).round() as u32
+                    };
+                    let def_id = self.devices.iter().find(|d| d.is_default).map(|d| d.id.as_str());
+                    if eq_opt_dev_id(def_id, Some(self.agc_state.device_id.as_str())) {
+                        self.default_vol = restored_vol;
+                    }
+                    if eq_opt_dev_id(self.selected_dev_id.as_deref(), Some(self.agc_state.device_id.as_str())) {
+                        self.master_vol = restored_vol;
+                    }
+                    self.update_tray_icon(false);
                 }
-                let restored_vol = if self.cfg.volume_limit_enabled {
-                    ((self.agc_state.base_scalar * 100.0).round() as u32).min(self.cfg.volume_limit.clamp(0, 100))
-                } else {
-                    (self.agc_state.base_scalar * 100.0).round() as u32
-                };
-                let def_id = self.devices.iter().find(|d| d.is_default).map(|d| d.id.as_str());
-                if eq_opt_dev_id(def_id, Some(self.agc_state.device_id.as_str())) {
-                    self.default_vol = restored_vol;
-                }
-                if eq_opt_dev_id(self.selected_dev_id.as_deref(), Some(self.agc_state.device_id.as_str())) {
-                    self.master_vol = restored_vol;
-                }
-                self.update_tray_icon(false);
             }
         } else {
             self.agc_handle = None;
@@ -3047,7 +3361,10 @@ impl AppState {
 
     fn toggle_agc(&mut self) {
         if self.agc_state.active {
-            self.disable_agc(true);
+            self.agc_reattach_attempts = 0;
+            self.agc_next_reattach_tick = 0;
+            self.agc_stable_since_tick = 0;
+            self.disable_agc(true, false);
             let txt = if self.cfg.language == AppLang::En {
                 "Leveler: OFF"
             } else {
@@ -3055,6 +3372,9 @@ impl AppState {
             };
             self.show_osd(txt);
         } else {
+            self.agc_reattach_attempts = 0;
+            self.agc_next_reattach_tick = 0;
+            self.agc_stable_since_tick = 0;
             self.enable_agc();
         }
         self.resize_popup_for_content();
@@ -3063,21 +3383,51 @@ impl AppState {
         }
     }
 
-    fn reattach_agc_if_active(&mut self) {
+    fn reattach_agc_if_active(&mut self, from_invalidation: bool) {
         if !self.agc_state.active {
             return;
         }
         let cur_def = self.devices.iter().find(|d| d.is_default).map(|d| d.id.as_str());
-        if eq_opt_dev_id(cur_def, Some(self.agc_state.device_id.as_str()))
-            && !self
-                .loopback_meter
-                .as_ref()
-                .map(|m| m.is_invalidated())
-                .unwrap_or(false)
-        {
+        let invalidated = self
+            .loopback_meter
+            .as_ref()
+            .map(|m| m.is_invalidated())
+            .unwrap_or(false);
+        if eq_opt_dev_id(cur_def, Some(self.agc_state.device_id.as_str())) && !invalidated {
             return;
         }
-        self.disable_agc(true);
+        let now = unsafe { GetTickCount64() };
+        if from_invalidation {
+            if now < self.agc_next_reattach_tick {
+                return;
+            }
+            let Some(backoff_ms) = agc_reattach_backoff_ms(self.agc_reattach_attempts) else {
+                crate::config::append_log("[ERROR] AGC loopback reattach limit reached; disabling");
+                self.agc_reattach_attempts = 0;
+                self.agc_next_reattach_tick = 0;
+                self.agc_stable_since_tick = 0;
+                self.disable_agc(true, false);
+                let msg = if self.cfg.language == AppLang::En {
+                    "Leveler disabled: device unstable"
+                } else {
+                    "Выравнивание отключено: сбой устройства"
+                };
+                self.show_osd_force(msg);
+                return;
+            };
+            self.agc_reattach_attempts = self.agc_reattach_attempts.saturating_add(1);
+            self.agc_next_reattach_tick = now.saturating_add(backoff_ms);
+            self.agc_stable_since_tick = 0;
+            crate::config::append_log(&format!(
+                "[WARN] AGC loopback invalidated; reattach attempt {} (next backoff {} ms)",
+                self.agc_reattach_attempts, backoff_ms
+            ));
+        } else {
+            self.agc_reattach_attempts = 0;
+            self.agc_next_reattach_tick = 0;
+            self.agc_stable_since_tick = 0;
+        }
+        self.disable_agc(true, false);
         self.enable_agc();
     }
 
@@ -3148,13 +3498,24 @@ impl AppState {
         let mut fallback_needed = false;
         if let Some(ref lm) = self.loopback_meter {
             if lm.is_invalidated() {
-                self.reattach_agc_if_active();
+                self.reattach_agc_if_active(true);
                 return;
             }
             if lm.is_failed() {
                 fallback_needed = true;
             } else {
-                self.agc_state.using_loopback = lm.is_running();
+                let running = lm.is_running();
+                self.agc_state.using_loopback = running;
+                if running && self.agc_reattach_attempts > 0 {
+                    let now_ok = unsafe { GetTickCount64() };
+                    if self.agc_stable_since_tick == 0 {
+                        self.agc_stable_since_tick = now_ok;
+                    } else if now_ok.saturating_sub(self.agc_stable_since_tick) >= 2000 {
+                        self.agc_reattach_attempts = 0;
+                        self.agc_next_reattach_tick = 0;
+                        self.agc_stable_since_tick = 0;
+                    }
+                }
             }
         }
         if fallback_needed {
@@ -3165,7 +3526,7 @@ impl AppState {
             self.agc_state.using_loopback = false;
         }
         self.agc_sess_refresh_tick = self.agc_sess_refresh_tick.wrapping_add(1);
-        if self.agc_sess_refresh_tick % 60 == 0 {
+        if self.agc_sess_refresh_tick % 120 == 0 {
             if let Some(ref mut lvl) = self.session_leveler {
                 let _ = lvl.refresh_sessions(&self.cfg);
             } else if !self.agc_state.device_id.is_empty() {
@@ -3174,24 +3535,22 @@ impl AppState {
                     self.session_leveler = Some(s);
                 }
             }
-            if !self.agc_state.device_id.is_empty() {
-                let fresh_eq = audio::detect_windows_loudness_eq(&self.agc_state.device_id);
-                if fresh_eq != self.agc_state.win_loudness_eq_active {
-                    self.agc_state.win_loudness_eq_active = fresh_eq;
-                    if !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
-                        unsafe { InvalidateRect(self.popup_hwnd, ptr::null(), 0) };
-                    }
-                }
-            }
         }
         let params = AgcParams::from_config(&self.cfg);
+        let poll_mute = self.audio_watcher.is_none() || self.agc_sess_refresh_tick % 40 == 0;
+        let cached_muted = self.agc_muted;
         let (min_db, max_db, cur_muted, measured_rms, measured_peak) = {
             let Some(ref h) = self.agc_handle else {
-                self.disable_agc(false);
+                self.disable_agc(false, false);
                 return;
             };
-            let Ok((_, _, muted)) = h.get_vol_db_scalar_mute() else {
-                return;
+            let muted = if poll_mute {
+                let Ok((_, _, m)) = h.get_vol_db_scalar_mute() else {
+                    return;
+                };
+                m
+            } else {
+                cached_muted
             };
             let (rms, pk) = if let Some(ref lm) = self.loopback_meter {
                 if lm.is_running() {
@@ -3336,7 +3695,11 @@ impl AppState {
                                     let est_sc = (self.agc_state.base_scalar
                                         * 10f32.powf((target_db - self.agc_state.base_db) / 34.0))
                                     .clamp(0.0, ceiling);
-                                    h.set_vol_scalar(est_sc).is_ok()
+                                    if should_write_unlearned_est_scalar(est_sc, cur_sc) {
+                                        h.set_vol_scalar(est_sc).is_ok()
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     h.set_vol_db(target_db).is_ok()
                                 };
@@ -3391,44 +3754,9 @@ impl AppState {
         self.clear_dev_icon_cache();
     }
 
-    fn load_app_icon(&mut self, exe_path: &str) -> *mut c_void {
-        if exe_path.is_empty() {
-            return ptr::null_mut();
-        }
-        let now = unsafe { GetTickCount64() };
-        if let Some(&(h, ts)) = self.app_icons.get(exe_path) {
-            if !h.is_null() || now.saturating_sub(ts) < 10_000 {
-                return h;
-            }
-        }
-        if self.app_icons.len() >= MAX_ICON_CACHE {
-            if let Some(k) = self.app_icons.keys().next().cloned() {
-                if let Some((h, _)) = self.app_icons.remove(&k) {
-                    if !h.is_null() {
-                        unsafe { DestroyIcon(h) };
-                    }
-                }
-            }
-        }
-        let mut sfi = ShFileInfoW {
-            h_icon: ptr::null_mut(),
-            i_icon: 0,
-            dw_attributes: 0,
-            sz_display_name: [0; 260],
-            sz_type_name: [0; 80],
-        };
-        let wp = wide(exe_path);
-        let ok = unsafe {
-            SHGetFileInfoW(wp.as_ptr(), 0, &mut sfi, std::mem::size_of::<ShFileInfoW>() as u32, SHGFI_ICON | SHGFI_SMALLICON)
-        };
-        let icon = if ok != 0 { sfi.h_icon } else { ptr::null_mut() };
-        self.app_icons.insert(exe_path.to_string(), (icon, now));
-        icon
-    }
-
-    fn get_tray_icon_handle(&mut self) -> (*mut c_void, String, String, String, u32, u16) {
+    fn resolve_tray_icon_request(&self) -> (usize, Option<(String, String, String, u32, bool, i32)>, Option<(String, String, String, u32, bool, i32)>, String, String, String, u32, u16) {
         if self.devices.is_empty() && !self.icons[5].is_null() {
-            return (self.icons[5], String::new(), String::new(), String::new(), 0, 0xE74F);
+            return (5, None, None, String::new(), String::new(), String::new(), 0, 0xE74F);
         }
         let def_info = self
             .devices
@@ -3438,6 +3766,7 @@ impl AppState {
         let (def_id, def_icon_path, def_ff, def_glyph) =
             def_info.unwrap_or_else(|| (String::new(), String::new(), 1, 0xE7F5));
         let spec = self.cfg.get_device_icon_spec(&def_id).to_string();
+        let idx = icon_index_for_volume(self.default_muted, self.default_vol);
         if self.cfg.display_device_icon_at_tray {
             let sm_sz = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) };
             let want_key = (
@@ -3448,37 +3777,21 @@ impl AppState {
                 self.default_muted,
                 sm_sz,
             );
-            if let Some((ref cached_key, cached_h)) = self.tray_dev_icon {
-                if *cached_key == want_key && !cached_h.is_null() {
-                    return (cached_h, def_id, spec, def_icon_path, def_ff, def_glyph);
-                }
+            let cached_ok = self
+                .tray_dev_icon
+                .as_ref()
+                .map(|(ck, h)| *ck == want_key && !h.is_null())
+                .unwrap_or(false);
+            if cached_ok {
+                return (idx, Some(want_key), None, def_id, spec, def_icon_path, def_ff, def_glyph);
             }
-            if let Some((_, old_h)) = self.tray_dev_icon.take() {
-                if !old_h.is_null() {
-                    unsafe { DestroyIcon(old_h) };
-                }
-            }
-            let base = icons::load_device_hicon(&spec, &def_icon_path, def_ff, sm_sz);
-            if !base.is_null() {
-                let final_h = if self.default_muted {
-                    let ov = icons::make_muted_overlay_icon(base, sm_sz);
-                    unsafe { DestroyIcon(base) };
-                    ov
-                } else {
-                    base
-                };
-                if !final_h.is_null() {
-                    self.tray_dev_icon = Some((want_key, final_h));
-                    return (final_h, def_id, spec, def_icon_path, def_ff, def_glyph);
-                }
-            }
+            return (idx, Some(want_key.clone()), Some(want_key), def_id, spec, def_icon_path, def_ff, def_glyph);
         }
-        let idx = icon_index_for_volume(self.default_muted, self.default_vol);
-        (self.icons[idx], def_id, spec, def_icon_path, def_ff, VOLUME_GLYPHS[idx])
+        (idx, None, None, def_id, spec, def_icon_path, def_ff, VOLUME_GLYPHS[idx])
     }
 
-    fn refresh_audio(&mut self, rebuild_drag_cache: bool) {
-        self.devices = audio::list_playback_devices().unwrap_or_default();
+    fn apply_devices_snapshot(&mut self, devs: Vec<AudioDevice>) {
+        self.devices = devs;
         if self.selected_dev_id.is_none()
             || !self
                 .devices
@@ -3495,23 +3808,28 @@ impl AppState {
         let dev_id_snap = self.selected_dev_id.clone();
         let dev_ref = dev_id_snap.as_deref();
         let def_id_snap = self.devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
-        let (v, m) = audio::get_master_volume_mute(dev_ref).unwrap_or((0, false));
+        let (v, m) = self
+            .devices
+            .iter()
+            .find(|d| eq_opt_dev_id(Some(d.id.as_str()), dev_ref))
+            .map(|d| (d.volume, d.muted))
+            .unwrap_or_else(|| audio::get_master_volume_mute(dev_ref).unwrap_or((0, false)));
         self.master_vol = v;
         self.master_muted = m;
         if eq_opt_dev_id(dev_ref, def_id_snap.as_deref()) || def_id_snap.is_none() {
             self.default_vol = v;
             self.default_muted = m;
         } else {
-            let (dv, dm) = audio::get_master_volume_mute(None).unwrap_or((0, false));
+            let (dv, dm) = self
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| (d.volume, d.muted))
+                .unwrap_or_else(|| audio::get_master_volume_mute(None).unwrap_or((0, false)));
             self.default_vol = dv;
             self.default_muted = dm;
         }
-        self.sessions = audio::list_sessions(dev_ref, &self.cfg).unwrap_or_default();
-        self.apply_session_display_vols();
-        if rebuild_drag_cache {
-            self.drag_cache = DragCache::build(dev_ref);
-        }
-        self.reattach_agc_if_active();
+        self.reattach_agc_if_active(false);
         if self.agc_state.active {
             if eq_opt_dev_id(def_id_snap.as_deref(), Some(self.agc_state.device_id.as_str())) {
                 self.agc_muted = self.default_muted;
@@ -3528,7 +3846,26 @@ impl AppState {
         self.update_tray_icon(false);
     }
 
+    fn refresh_devices_only(&mut self) {
+        let devs = audio::list_playback_devices().unwrap_or_default();
+        self.apply_devices_snapshot(devs);
+    }
+
+    fn refresh_audio(&mut self, rebuild_drag_cache: bool) {
+        self.refresh_devices_only();
+        let dev_id_snap = self.selected_dev_id.clone();
+        let dev_ref = dev_id_snap.as_deref();
+        self.sessions = audio::list_sessions(dev_ref, &self.cfg).unwrap_or_default();
+        self.apply_session_display_vols();
+        if rebuild_drag_cache {
+            self.drag_cache = DragCache::build(dev_ref);
+        }
+    }
+
     fn update_tray_icon(&mut self, force_add: bool) {
+        if SMOKE_MODE.load(Ordering::Acquire) {
+            return;
+        }
         let tip = if self.devices.is_empty() {
             if self.cfg.language == AppLang::En {
                 "No playback devices".to_string()
@@ -3553,7 +3890,7 @@ impl AppState {
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             sz_tip[i] = ch;
         }
-        let (icon, def_id, spec, def_icon_path, def_ff, glyph) = self.get_tray_icon_handle();
+        let (fallback_idx, want_dev_key, load_dev_key, def_id, spec, def_icon_path, def_ff, glyph) = self.resolve_tray_icon_request();
         let next_key = (
             def_id,
             spec,
@@ -3564,22 +3901,26 @@ impl AppState {
             self.light_taskbar,
             glyph,
         );
-        if !force_add && self.last_icon_key == next_key && self.last_tray_tip == tip {
+        let key_changed = self.last_icon_key != next_key;
+        if !force_add && !key_changed && self.last_tray_tip == tip {
+            return;
+        }
+        let now = unsafe { GetTickCount64() };
+        if !force_add && !key_changed && self.drag.is_some() && now.saturating_sub(self.last_tray_ipc_tick) < 80 {
             return;
         }
         self.last_icon_key = next_key;
         self.last_tray_tip = tip;
-        let nid = NotifyIconDataW::new(
-            self.tray_hwnd,
-            1,
-            NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            WM_TRAY,
-            icon,
-            sz_tip,
-        );
-        unsafe {
-            Shell_NotifyIconW(if force_add { NIM_ADD } else { NIM_MODIFY }, &nid);
-        }
+        let prev_force = self.pending_win32.tray_update.as_ref().map(|t| t.force_add).unwrap_or(false);
+        // Defer Shell_NotifyIconW and any DLL icon extraction outside &mut *STATE.
+        self.pending_win32.tray_update = Some(PendingTrayIcon {
+            hwnd: self.tray_hwnd,
+            force_add: force_add || prev_force,
+            fallback_idx,
+            want_dev_key,
+            load_dev_key,
+            tip: sz_tip,
+        });
     }
 
     fn unregister_hotkeys(&self) {
@@ -3681,20 +4022,19 @@ impl AppState {
         }
     }
 
-    fn measure_osd_width(&self, text: &str, s: f32) -> i32 {
+    fn measure_osd_width(&mut self, text: &str, s: f32) -> i32 {
         let sc = |v: i32| ((v as f32) * s).round() as i32;
         let min_w = sc(260);
         let max_w = sc(460);
+        let font = self.fonts.ensure_osd_font(sc(14));
         unsafe {
             let dc = CreateCompatibleDC(ptr::null_mut());
             if dc.is_null() {
                 return sc(300);
             }
-            let font = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             let old = SelectObject(dc, font);
             let tw = measure_text_width(dc, text);
             SelectObject(dc, old);
-            DeleteObject(font);
             DeleteDC(dc);
             (tw + sc(36)).clamp(min_w, max_w)
         }
@@ -3712,13 +4052,23 @@ impl AppState {
         if self.osd_hwnd.is_null() {
             return;
         }
-        let cfg = preview_draft.unwrap_or(&self.cfg);
-        if !force && preview_draft.is_none() && !cfg.osd_enabled {
+        let (osd_enabled, screen_idx, osd_pos, v_indent, h_indent, disp_sec) = {
+            let cfg = preview_draft.unwrap_or(&self.cfg);
+            (
+                cfg.osd_enabled,
+                cfg.selected_screen_index,
+                cfg.osd_position,
+                cfg.osd_vertical_indent,
+                cfg.osd_horizontal_indent,
+                cfg.osd_display_sec,
+            )
+        };
+        if !force && preview_draft.is_none() && !osd_enabled {
             return;
         }
         self.osd_text = text.to_string();
         self.osd_preview_dark = preview_draft.map(|d| effective_is_dark(d.theme_mode));
-        let (wa, h_mon) = monitor_work_area_and_handle(cfg.selected_screen_index);
+        let (wa, h_mon) = monitor_work_area_and_handle(screen_idx);
         let s = monitor_dpi_scale(h_mon, self.osd_hwnd);
         let sc = |v: i32| ((v as f32) * s).round() as i32;
         let w = self.measure_osd_width(text, s);
@@ -3727,11 +4077,11 @@ impl AppState {
             wa,
             w,
             h,
-            cfg.osd_position,
-            sc(cfg.osd_vertical_indent),
-            sc(cfg.osd_horizontal_indent),
+            osd_pos,
+            sc(v_indent),
+            sc(h_indent),
         );
-        let ms = (cfg.osd_display_sec.clamp(MIN_OSD_SEC, MAX_OSD_SEC)) * 1000;
+        let ms = (disp_sec.clamp(MIN_OSD_SEC, MAX_OSD_SEC)) * 1000;
         let dark = self.osd_preview_dark.unwrap_or(self.dark_popup);
         self.pending_win32.osd_show = Some((self.osd_hwnd, x, y, w, h, ms, dark));
     }
@@ -3853,7 +4203,7 @@ impl AppState {
         let on_agc_dev = self
             .session_leveler
             .as_ref()
-            .map(|l| self.selected_dev_id.as_deref() == Some(l.device_id.as_str()))
+            .map(|l| eq_opt_dev_id(self.selected_dev_id.as_deref(), Some(l.device_id.as_str())))
             .unwrap_or(false);
         if on_agc_dev {
             if let Some(ref mut lvl) = self.session_leveler {
@@ -3890,7 +4240,7 @@ impl AppState {
         self.hover_idx = None;
         self.pressed_idx = None;
         self.tracking_mouse = false;
-        audio::clear_pid_exe_cache();
+        self.back_buf.destroy();
     }
 
     fn apply_config(&mut self, new_cfg: AppConfig) {
@@ -3934,6 +4284,8 @@ impl AppState {
                 if self.cfg.auto_switch_on_device_select {
                     match audio::switch_output_and_linked_mic(&dev_id, &self.cfg.device_mics) {
                         Ok(mic_res) => {
+                            self.last_self_switch_tick = unsafe { GetTickCount64() };
+                            self.last_self_switch_id = Some(dev_id.clone());
                             self.last_synced_output_id = Some(dev_id.clone());
                             self.selected_dev_id = Some(dev_id.clone());
                             let dname = self
@@ -3962,6 +4314,8 @@ impl AppState {
         match cmd {
             CMD_CYCLE_DEV => match audio::cycle_device_with_mic(&self.cfg.cycle_devices, &self.cfg.device_mics) {
                 Ok((d, mic_res)) => {
+                    self.last_self_switch_tick = unsafe { GetTickCount64() };
+                    self.last_self_switch_id = Some(d.id.clone());
                     self.last_synced_output_id = Some(d.id.clone());
                     self.selected_dev_id = Some(d.id);
                     self.sync_popup_after_device_switch();
@@ -3986,14 +4340,7 @@ impl AppState {
                             }
                         }
                         self.update_tray_icon(false);
-                        let txt = if self.cfg.language == AppLang::En {
-                            if m { "Muted" } else { "Unmuted" }
-                        } else if m {
-                            "Без звука"
-                        } else {
-                            "Звук вкл"
-                        };
-                        self.show_osd(txt);
+                        self.show_osd(fmt_mute_state(m, self.cfg.language));
                     }
                     Err(e) => {
                         crate::config::append_log(&format!("[ERROR] toggle_master_mute: 0x{e:08X}"));
@@ -4031,11 +4378,65 @@ impl AppState {
         None
     }
 
+    fn step_fg_volume(&mut self, delta: i32) {
+        let use_lvl = self.agc_state.active && self.session_leveler.is_some();
+        let lvl_res = if use_lvl {
+            self.session_leveler.as_mut().and_then(|l| l.step_foreground_volume(delta, &self.cfg))
+        } else {
+            None
+        };
+        if let Some((name, v)) = lvl_res {
+            self.apply_session_display_vols();
+            self.show_osd(&format!("{name}: {v}%"));
+        } else if !use_lvl {
+            match audio::step_foreground_volume(delta, &self.cfg) {
+                Ok(Some((name, v))) => {
+                    if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
+                        let nk = audio::unicode_key(&name);
+                        for s in &mut self.sessions {
+                            if self.cfg.sync_app_volume
+                                || audio::unicode_key(&s.display_name) == nk
+                            {
+                                s.volume = v;
+                            }
+                        }
+                    }
+                    self.show_osd(&format!("{name}: {v}%"));
+                }
+                Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
+                    if let Ok(Some((name, v))) = audio::step_session_volume(None, &self.cfg.music_app_name, delta, &self.cfg) {
+                        if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
+                            let mk = audio::unicode_key(self.cfg.music_app_name.trim());
+                            for s in &mut self.sessions {
+                                if self.cfg.sync_app_volume
+                                    || audio::session_matches_target(&s.key, &s.exe_path, &self.cfg.music_app_name)
+                                    || audio::unicode_key(&s.display_name) == mk
+                                {
+                                    s.volume = v;
+                                }
+                            }
+                        }
+                        self.show_osd(&format!("{name}: {v}%"));
+                    }
+                }
+                _ => {}
+            }
+        } else if !self.cfg.music_app_name.trim().is_empty() {
+            let target = self.cfg.music_app_name.clone();
+            if let Some((name, v)) = self.session_leveler.as_mut().and_then(|l| l.step_user_volume(&target, delta, &self.cfg)) {
+                self.apply_session_display_vols();
+                self.show_osd(&format!("{name}: {v}%"));
+            }
+        }
+    }
+
     fn handle_hotkey(&mut self, id: i32) {
         let step = self.cfg.volume_step as i32;
         if id == HK_CYCLE_DEVICES {
             match audio::cycle_device_with_mic(&self.cfg.cycle_devices, &self.cfg.device_mics) {
                 Ok((d, mic_res)) => {
+                    self.last_self_switch_tick = unsafe { GetTickCount64() };
+                    self.last_self_switch_id = Some(d.id.clone());
                     self.last_synced_output_id = Some(d.id.clone());
                     self.selected_dev_id = Some(d.id);
                     self.sync_popup_after_device_switch();
@@ -4082,122 +4483,15 @@ impl AppState {
                         self.agc_muted = m;
                     }
                     let def_id = self.devices.iter().find(|d| d.is_default).map(|d| d.id.as_str());
-                    if self.selected_dev_id.as_deref() == def_id || def_id.is_none() {
+                    if eq_opt_dev_id(self.selected_dev_id.as_deref(), def_id) || def_id.is_none() {
                         self.master_muted = m;
                     }
                     self.update_tray_icon(false);
-                    let txt = if self.cfg.language == AppLang::En {
-                        if m { "Muted" } else { "Unmuted" }
-                    } else if m {
-                        "Без звука"
-                    } else {
-                        "Звук вкл"
-                    };
-                    self.show_osd(txt);
+                    self.show_osd(fmt_mute_state(m, self.cfg.language));
                 }
             }
-            HK_FG_UP => {
-                let use_lvl = self.agc_state.active && self.session_leveler.is_some();
-                let lvl_res = if use_lvl {
-                    self.session_leveler.as_mut().and_then(|l| l.step_foreground_volume(step, &self.cfg))
-                } else {
-                    None
-                };
-                if let Some((name, v)) = lvl_res {
-                    self.apply_session_display_vols();
-                    self.show_osd(&format!("{name}: {v}%"));
-                } else if !use_lvl {
-                    match audio::step_foreground_volume(step, &self.cfg) {
-                        Ok(Some((name, v))) => {
-                            if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
-                                let nk = audio::unicode_key(&name);
-                                for s in &mut self.sessions {
-                                    if self.cfg.sync_app_volume
-                                        || audio::unicode_key(&s.display_name) == nk
-                                    {
-                                        s.volume = v;
-                                    }
-                                }
-                            }
-                            self.show_osd(&format!("{name}: {v}%"));
-                        }
-                        Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
-                            if let Ok(Some((name, v))) = audio::step_session_volume(None, &self.cfg.music_app_name, step, &self.cfg) {
-                                if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
-                                    let mk = audio::unicode_key(self.cfg.music_app_name.trim());
-                                    for s in &mut self.sessions {
-                                        if self.cfg.sync_app_volume
-                                            || audio::session_matches_target(&s.key, &s.exe_path, &self.cfg.music_app_name)
-                                            || audio::unicode_key(&s.display_name) == mk
-                                        {
-                                            s.volume = v;
-                                        }
-                                    }
-                                }
-                                self.show_osd(&format!("{name}: {v}%"));
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if !self.cfg.music_app_name.trim().is_empty() {
-                    let target = self.cfg.music_app_name.clone();
-                    if let Some((name, v)) = self.session_leveler.as_mut().and_then(|l| l.step_user_volume(&target, step, &self.cfg)) {
-                        self.apply_session_display_vols();
-                        self.show_osd(&format!("{name}: {v}%"));
-                    }
-                }
-            }
-            HK_FG_DOWN => {
-                let use_lvl = self.agc_state.active && self.session_leveler.is_some();
-                let lvl_res = if use_lvl {
-                    self.session_leveler.as_mut().and_then(|l| l.step_foreground_volume(-step, &self.cfg))
-                } else {
-                    None
-                };
-                if let Some((name, v)) = lvl_res {
-                    self.apply_session_display_vols();
-                    self.show_osd(&format!("{name}: {v}%"));
-                } else if !use_lvl {
-                    match audio::step_foreground_volume(-step, &self.cfg) {
-                        Ok(Some((name, v))) => {
-                            if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
-                                let nk = audio::unicode_key(&name);
-                                for s in &mut self.sessions {
-                                    if self.cfg.sync_app_volume
-                                        || audio::unicode_key(&s.display_name) == nk
-                                    {
-                                        s.volume = v;
-                                    }
-                                }
-                            }
-                            self.show_osd(&format!("{name}: {v}%"));
-                        }
-                        Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
-                            if let Ok(Some((name, v))) = audio::step_session_volume(None, &self.cfg.music_app_name, -step, &self.cfg) {
-                                if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
-                                    let mk = audio::unicode_key(self.cfg.music_app_name.trim());
-                                    for s in &mut self.sessions {
-                                        if self.cfg.sync_app_volume
-                                            || audio::session_matches_target(&s.key, &s.exe_path, &self.cfg.music_app_name)
-                                            || audio::unicode_key(&s.display_name) == mk
-                                        {
-                                            s.volume = v;
-                                        }
-                                    }
-                                }
-                                self.show_osd(&format!("{name}: {v}%"));
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if !self.cfg.music_app_name.trim().is_empty() {
-                    let target = self.cfg.music_app_name.clone();
-                    if let Some((name, v)) = self.session_leveler.as_mut().and_then(|l| l.step_user_volume(&target, -step, &self.cfg)) {
-                        self.apply_session_display_vols();
-                        self.show_osd(&format!("{name}: {v}%"));
-                    }
-                }
-            }
+            HK_FG_UP => self.step_fg_volume(step),
+            HK_FG_DOWN => self.step_fg_volume(-step),
             HK_FG_MUTE => match audio::toggle_foreground_mute(&self.cfg) {
                 Ok(Some((name, m))) => {
                     if self.selected_is_default_device() && !self.popup_hwnd.is_null() && unsafe { IsWindowVisible(self.popup_hwnd) != 0 } {
@@ -4208,13 +4502,7 @@ impl AppState {
                             }
                         }
                     }
-                    let txt = if self.cfg.language == AppLang::En {
-                        if m { "Muted" } else { "Unmuted" }
-                    } else if m {
-                        "Без звука"
-                    } else {
-                        "Звук вкл"
-                    };
+                    let txt = fmt_mute_state(m, self.cfg.language);
                     self.show_osd(&format!("{name}: {txt}"));
                 }
                 Ok(None) if !self.cfg.music_app_name.trim().is_empty() => {
@@ -4229,13 +4517,7 @@ impl AppState {
                                 }
                             }
                         }
-                        let txt = if self.cfg.language == AppLang::En {
-                            if m { "Muted" } else { "Unmuted" }
-                        } else if m {
-                            "Без звука"
-                        } else {
-                            "Звук вкл"
-                        };
+                        let txt = fmt_mute_state(m, self.cfg.language);
                         self.show_osd(&format!("{}: {txt}", self.cfg.music_app_name));
                     }
                 }
@@ -4301,6 +4583,8 @@ impl AppState {
                     match off {
                         0 => match audio::switch_output_and_linked_mic(&h.target_key, &self.cfg.device_mics) {
                             Ok(mic_res) => {
+                                self.last_self_switch_tick = unsafe { GetTickCount64() };
+                                self.last_self_switch_id = Some(h.target_key.clone());
                                 self.last_synced_output_id = Some(h.target_key.clone());
                                 self.selected_dev_id = Some(h.target_key);
                                 self.sync_popup_after_device_switch();
@@ -4373,29 +4657,23 @@ impl AppState {
         let dpi = unsafe { GetDpiForWindow(self.popup_hwnd) };
         let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
         let dev_ico_sz = ((18.0 * s).round() as i32).max(16);
+        let now_tick = unsafe { GetTickCount64() };
 
-        // Warm only uncached icon entries so normal repaints perform zero heap allocations.
-        let missing_apps: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|x| !x.exe_path.is_empty() && !self.app_icons.contains_key(&x.exe_path))
-            .map(|x| x.exe_path.clone())
-            .collect();
-        for p in missing_apps {
-            let _ = self.load_app_icon(&p);
+        // Touch cached icons for LRU freshness before immutable lookups during render_popup_surface.
+        for sess in &self.sessions {
+            if !sess.exe_path.is_empty() {
+                if let Some(entry) = self.app_icons.get_mut(&sess.exe_path) {
+                    entry.1 = now_tick;
+                }
+            }
         }
-        let missing_devs: Vec<AudioDevice> = self
-            .devices
-            .iter()
-            .filter(|d| {
-                let spec = self.cfg.get_device_icon_spec(&d.id);
-                let key = (d.id.clone(), spec.to_string(), d.icon_path.clone(), dev_ico_sz);
-                !self.popup_dev_icons.contains_key(&key)
-            })
-            .cloned()
-            .collect();
-        for d in &missing_devs {
-            let _ = self.load_popup_dev_icon(d, dev_ico_sz);
+        for d in &self.devices {
+            let spec = self.cfg.get_device_icon_spec(&d.id);
+            if let Some(c) = self.popup_dev_icons.iter_mut().find(|c| {
+                eq_dev_id(&c.dev_id, &d.id) && c.spec == spec && c.icon_path == d.icon_path && c.size_px == dev_ico_sz
+            }) {
+                c.last_used = now_tick;
+            }
         }
 
         self.fonts.ensure(dpi, s);
@@ -4404,6 +4682,8 @@ impl AppState {
         let params = AgcParams::from_config(&self.cfg);
         let agc_disp = AgcDisplay {
             active: self.agc_state.active,
+            on_selected_dev: self.agc_state.active
+                && eq_opt_dev_id(self.selected_dev_id.as_deref(), Some(self.agc_state.device_id.as_str())),
             muted: self.agc_muted,
             applied_factor: self.agc_state.applied_atten_factor,
             using_loopback: self.agc_state.using_loopback,
@@ -4430,14 +4710,24 @@ impl AppState {
         };
         let mut dev_icon_fn = |d: &AudioDevice| {
             let spec = cfg_ref.get_device_icon_spec(&d.id);
-            let key = (d.id.clone(), spec.to_string(), d.icon_path.clone(), dev_ico_sz);
-            dev_icons_ref.get(&key).copied().unwrap_or(ptr::null_mut())
+            dev_icons_ref
+                .iter()
+                .find(|c| {
+                    eq_dev_id(&c.dev_id, &d.id)
+                        && c.spec == spec
+                        && c.icon_path == d.icon_path
+                        && c.size_px == dev_ico_sz
+                })
+                .map(|c| c.hicon)
+                .unwrap_or(ptr::null_mut())
         };
         let active_scrub_target = match &self.drag {
             Some((DragTarget::Scrub { target, moved: true, .. }, _)) => Some(target),
             _ => None,
         };
-        let (hits, max_scroll, clip_rc) = render_popup_surface(
+        // Reuse hits Vec capacity across repaints; missing icons are pre-warmed outside &mut *STATE.
+        let mut hits = std::mem::take(&mut self.hits);
+        let (max_scroll, clip_rc) = render_popup_surface(
             mem_dc,
             w,
             h,
@@ -4457,6 +4747,7 @@ impl AppState {
             self.active_edit.as_ref(),
             active_scrub_target,
             &self.fonts,
+            &mut hits,
             &mut icon_fn,
             &mut dev_icon_fn,
         );
@@ -4484,7 +4775,7 @@ impl AppState {
         }
     }
 
-    fn draw_osd(&self) {
+    fn draw_osd(&mut self) {
         let mut ps: PaintStruct = unsafe { std::mem::zeroed() };
         let hdc = unsafe { BeginPaint(self.osd_hwnd, &mut ps) };
         let mut cr = Rect::default();
@@ -4500,6 +4791,7 @@ impl AppState {
         } else {
             &self.cached_palette
         };
+        let font = self.fonts.ensure_osd_font(sc(14));
         unsafe {
             SetBkMode(hdc, TRANSPARENT_BK);
             let gp = GpCanvas::from_hdc(hdc);
@@ -4508,7 +4800,6 @@ impl AppState {
                 g.stroke_round_rect(0.5, 0.5, (w - 1) as f32, (h - 1) as f32, sc(8) as f32, 1.2, pal.accent.argb(255));
             }
             drop(gp);
-            let font = CreateFontW(-sc(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             let old = SelectObject(hdc, font);
             draw_text_line(
                 hdc,
@@ -4518,7 +4809,6 @@ impl AppState {
                 DT_CENTER | DT_END_ELLIPSIS,
             );
             SelectObject(hdc, old);
-            DeleteObject(font);
             EndPaint(self.osd_hwnd, &ps);
         }
     }
@@ -4769,11 +5059,22 @@ fn on_settings_saved(cfg: AppConfig) {
         crate::config::append_log(&format!("[ERROR] save_config failed: {e}"));
     }
     unsafe {
-        if !STATE.is_null() {
-            (*STATE).apply_config(cfg);
+        if let Some(failures) = with_state_mut(|st| {
+            st.apply_config(cfg.clone());
+            st.hotkey_failures.clone()
+        }) {
             flush_pending_win32_from_state();
-            let failures = (*STATE).hotkey_failures.clone();
             settings_ui::update_hotkey_failures_if_open(failures);
+        } else if state_is_borrowed() {
+            let tray_hwnd = STATE_TRAY_HWND.get();
+            if !tray_hwnd.is_null() {
+                STATE_DEFERRED_SAVE_CFG.with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        *g = Some(cfg);
+                    }
+                });
+                PostMessageW(tray_hwnd, WM_APP_DEFERRED_SETTINGS_SAVED, 0, 0);
+            }
         }
     }
 }
@@ -4782,44 +5083,130 @@ fn on_settings_closed() {}
 
 fn on_preview_osd(draft: AppConfig) {
     unsafe {
-        if !STATE.is_null() {
-            (*STATE).show_osd_preview(&draft);
+        if with_state_mut(|st| st.show_osd_preview(&draft)).is_some() {
             flush_pending_win32_from_state();
+        } else if state_is_borrowed() {
+            let tray_hwnd = STATE_TRAY_HWND.get();
+            if !tray_hwnd.is_null() {
+                STATE_DEFERRED_PREVIEW_CFG.with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        *g = Some(draft);
+                    }
+                });
+                PostMessageW(tray_hwnd, WM_APP_DEFERRED_PREVIEW_OSD, 0, 0);
+            }
         }
     }
 }
 
 unsafe fn hide_popup_from_state() {
-    let hwnd_opt = if STATE.is_null() {
-        None
-    } else {
-        let st = &mut *STATE;
+    let Some(hwnd) = with_state_mut(|st| {
         if st.active_edit.is_some() {
             st.commit_edit();
         }
-        Some(st.popup_hwnd)
+        st.popup_hwnd
+    }) else {
+        return;
     };
-    if let Some(hwnd) = hwnd_opt {
-        ReleaseCapture();
-        ShowWindow(hwnd, SW_HIDE);
-        if !STATE.is_null() {
-            (*STATE).on_popup_hidden();
+    ReleaseCapture();
+    ShowWindow(hwnd, SW_HIDE);
+    let _ = with_state_mut(|st| st.on_popup_hidden());
+    flush_pending_win32_from_state();
+}
+
+unsafe fn warm_popup_icons_outside_borrow(hwnd: *mut c_void) {
+    let dpi = GetDpiForWindow(hwnd);
+    let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
+    let dev_ico_sz = ((18.0 * s).round() as i32).max(16);
+    let now = GetTickCount64();
+    let Some((missing_apps, missing_devs)) = with_state_ref(|st| {
+        let apps: Vec<String> = st
+            .sessions
+            .iter()
+            .filter(|x| !x.exe_path.is_empty())
+            .filter(|x| match st.app_icons.get(&x.exe_path) {
+                Some(&(h, ts)) => h.is_null() && now.saturating_sub(ts) >= 10_000,
+                None => true,
+            })
+            .map(|x| x.exe_path.clone())
+            .collect();
+        let devs: Vec<(String, String, String, u32)> = st
+            .devices
+            .iter()
+            .filter_map(|d| {
+                let spec = st.cfg.get_device_icon_spec(&d.id);
+                let cached = st.popup_dev_icons.iter().any(|c| {
+                    eq_dev_id(&c.dev_id, &d.id) && c.spec == spec && c.icon_path == d.icon_path && c.size_px == dev_ico_sz
+                });
+                if cached {
+                    None
+                } else {
+                    Some((d.id.clone(), spec.to_string(), d.icon_path.clone(), d.form_factor))
+                }
+            })
+            .collect();
+        (apps, devs)
+    }) else {
+        return;
+    };
+    if missing_apps.is_empty() && missing_devs.is_empty() {
+        return;
+    }
+    // Load shell/DLL icons with NO active STATE borrow to prevent STA reentrant aliasing UB.
+    let mut loaded_apps = Vec::with_capacity(missing_apps.len());
+    for p in missing_apps {
+        let mut sfi = ShFileInfoW {
+            h_icon: ptr::null_mut(),
+            i_icon: 0,
+            dw_attributes: 0,
+            sz_display_name: [0; 260],
+            sz_type_name: [0; 80],
+        };
+        let wp = wide(&p);
+        let ok = SHGetFileInfoW(wp.as_ptr(), 0, &mut sfi, std::mem::size_of::<ShFileInfoW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+        loaded_apps.push((p, if ok != 0 { sfi.h_icon } else { ptr::null_mut() }));
+    }
+    let mut loaded_devs = Vec::with_capacity(missing_devs.len());
+    for (dev_id, spec, icon_path, ff) in missing_devs {
+        let h = icons::load_device_hicon(&spec, &icon_path, ff, dev_ico_sz);
+        loaded_devs.push((dev_id, spec, icon_path, h));
+    }
+    if with_state_mut(|st| {
+        for (p, h) in loaded_apps.drain(..) {
+            st.insert_app_icon(p, h, now);
+        }
+        for (dev_id, spec, icon_path, h) in loaded_devs.drain(..) {
+            st.insert_popup_dev_icon(dev_id, spec, icon_path, dev_ico_sz, h, now);
+        }
+    })
+    .is_none()
+    {
+        for (_, h) in loaded_apps {
+            if !h.is_null() {
+                DestroyIcon(h);
+            }
+        }
+        for (_, _, _, h) in loaded_devs {
+            if !h.is_null() {
+                DestroyIcon(h);
+            }
         }
     }
 }
 
 unsafe fn show_menu_from_state() {
-    let built = {
-        if STATE.is_null() {
-            return;
-        }
-        let st = &mut *STATE;
-        st.refresh_audio(false);
+    if state_is_none() || state_is_borrowed() {
+        return;
+    }
+    // Fetch playback devices outside STATE borrow to avoid holding mutable borrow across COM RPC.
+    let fresh_devs = audio::list_playback_devices().unwrap_or_default();
+    let Some((menu, tray_hwnd, dev_ids)) = with_state_mut(|st| {
+        st.apply_devices_snapshot(fresh_devs);
         let is_en = st.cfg.language == AppLang::En;
         let t = |ru: &'static str, en: &'static str| if is_en { en } else { ru };
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            return;
+            return None;
         }
         AppendMenuW(menu, MF_STRING, CMD_OPEN_MIXER, wide(t("Открыть микшер", "Open mixer")).as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_CYCLE_DEV, wide(t("Переключить устройство", "Cycle audio device")).as_ptr());
@@ -4841,7 +5228,8 @@ unsafe fn show_menu_from_state() {
         let mut dev_ids: Vec<String> = Vec::with_capacity(st.devices.len());
         for (i, d) in st.devices.iter().enumerate() {
             let flags = MF_STRING | if d.is_default { MF_CHECKED } else { 0 };
-            AppendMenuW(menu, flags, CMD_DEV_BASE + i, wide(&d.name).as_ptr());
+            let escaped = escape_menu_amp(&d.name);
+            AppendMenuW(menu, flags, CMD_DEV_BASE + i, wide(&escaped).as_ptr());
             dev_ids.push(d.id.clone());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -4853,9 +5241,11 @@ unsafe fn show_menu_from_state() {
         AppendMenuW(menu, MF_STRING, CMD_RELOAD_INI, wide(t("Перезагрузить INI", "Reload INI")).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_EXIT, wide(t("Выход", "Exit")).as_ptr());
-        (menu, st.tray_hwnd, dev_ids)
+        Some((menu, st.tray_hwnd, dev_ids))
+    })
+    .flatten() else {
+        return;
     };
-    let (menu, tray_hwnd, dev_ids) = built;
     flush_pending_win32_from_state();
     let mut pt = Point::default();
     GetCursorPos(&mut pt);
@@ -4871,14 +5261,15 @@ unsafe fn show_menu_from_state() {
     ) as usize;
     PostMessageW(tray_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
-    if cmd == 0 || STATE.is_null() {
+    if cmd == 0 || state_is_none() {
         return;
     }
     if cmd == CMD_SETTINGS || cmd == CMD_HOTKEY_CONFLICTS {
         hide_popup_from_state();
-        let (cfg_clone, failures) = {
-            let st = &*STATE;
+        let Some((cfg_clone, failures)) = with_state_ref(|st| {
             (st.cfg.clone(), st.hotkey_failures.clone())
+        }) else {
+            return;
         };
         if cmd == CMD_HOTKEY_CONFLICTS {
             settings_ui::open_settings_on_tab(cfg_clone, settings_ui::SettingsTab::Hotkeys, failures, on_settings_saved, on_settings_closed, on_preview_osd);
@@ -4896,10 +5287,7 @@ unsafe fn show_menu_from_state() {
         PostMessageW(tray_hwnd, WM_CLOSE, 0, 0);
         return;
     }
-    let shell_act = {
-        let st = &mut *STATE;
-        st.handle_menu_cmd(cmd, &dev_ids)
-    };
+    let shell_act = with_state_mut(|st| st.handle_menu_cmd(cmd, &dev_ids)).flatten();
     flush_pending_win32_from_state();
     if let Some(act) = shell_act {
         run_shell_action(act);
@@ -4907,11 +5295,7 @@ unsafe fn show_menu_from_state() {
 }
 
 unsafe fn open_popup_from_state(from_tray_click: bool) {
-    if STATE.is_null() {
-        return;
-    }
-    let (hwnd, x, y, w, h, z, dark_popup) = {
-        let st = &mut *STATE;
+    let Some((hwnd, x, y, w, h, z, dark_popup)) = with_state_mut(|st| {
         st.refresh_audio(true);
         let (wa, h_mon, anchor) = if st.cfg.remember_last_position {
             match (st.cfg.window_left, st.cfg.window_top) {
@@ -4961,15 +5345,15 @@ unsafe fn open_popup_from_state(from_tray_click: bool) {
             watcher.rebind_sessions(bind_id.as_deref());
         }
         SetTimer(st.tray_hwnd, TIMER_POPUP_SYNC, 600, ptr::null_mut());
-        st.suppress_dpi_resize = true;
+        STATE_SUPPRESS_DPI.set(true);
         let z = if st.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
         (st.popup_hwnd, x, y, w, h, z, st.dark_popup)
+    }) else {
+        return;
     };
     apply_dwm_frame(hwnd, dark_popup);
     SetWindowPos(hwnd, z as *mut c_void, x, y, w, h, SWP_SHOWWINDOW);
-    if !STATE.is_null() {
-        (*STATE).suppress_dpi_resize = false;
-    }
+    STATE_SUPPRESS_DPI.set(false);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     InvalidateRect(hwnd, ptr::null(), 0);
@@ -4977,27 +5361,26 @@ unsafe fn open_popup_from_state(from_tray_click: bool) {
 }
 
 unsafe fn toggle_popup_from_state(from_tray_click: bool) {
-    let cfg_opt = {
-        if STATE.is_null() {
-            return;
-        }
-        let st = &mut *STATE;
+    let Some(popup_enabled_hwnd) = with_state_ref(|st| {
         if !st.cfg.popup_enabled {
             None
         } else {
             Some(st.popup_hwnd)
         }
+    }) else {
+        return;
     };
-    let Some(_) = cfg_opt else {
+    let Some(_) = popup_enabled_hwnd else {
         show_menu_from_state();
         return;
     };
-    let (vis, too_soon) = {
-        let st = &*STATE;
+    let Some((vis, too_soon)) = with_state_ref(|st| {
         (
             IsWindowVisible(st.popup_hwnd) != 0,
             GetTickCount64().saturating_sub(st.last_deactivate_tick) < 220,
         )
+    }) else {
+        return;
     };
     if vis {
         hide_popup_from_state();
@@ -5014,49 +5397,94 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
         PostQuitMessage(0);
         return 0;
     }
-    if STATE.is_null() {
+    if state_is_none() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
-    let tb_msg = (*STATE).taskbar_created_msg;
+    let tb_msg = STATE_TASKBAR_MSG.get();
+    if state_is_borrowed() {
+        if msg == WM_CLOSE {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if msg == tb_msg && tb_msg != 0 {
+            PostMessageW(hwnd, msg, 0, 0);
+            return 0;
+        }
+        match msg {
+            WM_SETTINGCHANGE => {
+                if is_theme_setting_change(l) {
+                    PostMessageW(hwnd, WM_APP_DEFERRED_THEME, 0, 0);
+                }
+                return 0;
+            }
+            WM_AUDIO_EVENT
+            | WM_AUDIO_VOL_CHANGED
+            | WM_SHOW_MIXER
+            | WM_HOTKEY
+            | WM_COMMAND
+            | WM_APP_DEFERRED_THEME
+            | WM_APP_DEFERRED_SETTINGS_SAVED
+            | WM_APP_DEFERRED_PREVIEW_OSD => {
+                PostMessageW(hwnd, msg, w, l);
+                return 0;
+            }
+            WM_TRAY => {
+                let ev = (l as u32) & 0xFFFF;
+                if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU || ev == WM_MBUTTONUP {
+                    PostMessageW(hwnd, WM_TRAY, w, l);
+                }
+                return 0;
+            }
+            WM_TIMER => {
+                if w == TIMER_SMOKE_EXIT {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                } else if w == TIMER_AUDIO_COALESCE {
+                    SetTimer(hwnd, TIMER_AUDIO_COALESCE, 50, ptr::null_mut());
+                } else if w == TIMER_DEBOUNCE_SAVE {
+                    SetTimer(hwnd, TIMER_DEBOUNCE_SAVE, 100, ptr::null_mut());
+                }
+                return 0;
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
     if msg == tb_msg && tb_msg != 0 {
-        let st = &mut *STATE;
-        st.update_tray_icon(true);
+        let _ = with_state_mut(|st| st.update_tray_icon(true));
+        flush_pending_win32_from_state();
         return 0;
     }
     match msg {
-        WM_SETTINGCHANGE => {
-            {
-                let st = &mut *STATE;
-                let new_lt = is_light_taskbar();
-                let new_dark = effective_is_dark(st.cfg.theme_mode);
-                if new_lt != st.light_taskbar {
-                    st.light_taskbar = new_lt;
-                    st.last_icon_key = (String::new(), String::new(), String::new(), 0, false, false, !new_lt, 0);
-                    st.last_tray_tip.clear();
-                    destroy_volume_icons(&mut st.icons);
-                    st.icons = build_volume_icons(new_lt);
-                    st.clear_dev_icon_cache();
-                    st.update_tray_icon(false);
-                }
-                st.cached_palette = Palette::for_mode(new_dark);
-                if new_dark != st.dark_popup {
-                    st.dark_popup = new_dark;
-                    if !st.popup_hwnd.is_null() {
-                        st.pending_win32.dwm_popup = Some((st.popup_hwnd, new_dark));
-                    }
-                    if !st.osd_hwnd.is_null() {
-                        st.pending_win32.dwm_osd = Some((st.osd_hwnd, new_dark));
-                    }
-                } else {
-                    if !st.popup_hwnd.is_null() {
-                        InvalidateRect(st.popup_hwnd, ptr::null(), 0);
-                    }
-                    if !st.osd_hwnd.is_null() {
-                        InvalidateRect(st.osd_hwnd, ptr::null(), 0);
-                    }
+        WM_APP_DEFERRED_THEME => {
+            apply_theme_change_from_state();
+            0
+        }
+        WM_APP_DEFERRED_SETTINGS_SAVED => {
+            let cfg_opt = STATE_DEFERRED_SAVE_CFG.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()));
+            if let Some(cfg) = cfg_opt {
+                if let Some(failures) = with_state_mut(|st| {
+                    st.apply_config(cfg);
+                    st.hotkey_failures.clone()
+                }) {
+                    flush_pending_win32_from_state();
+                    settings_ui::update_hotkey_failures_if_open(failures);
                 }
             }
-            flush_pending_win32_from_state();
+            0
+        }
+        WM_APP_DEFERRED_PREVIEW_OSD => {
+            let draft_opt = STATE_DEFERRED_PREVIEW_CFG.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()));
+            if let Some(draft) = draft_opt {
+                if with_state_mut(|st| st.show_osd_preview(&draft)).is_some() {
+                    flush_pending_win32_from_state();
+                }
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if !is_theme_setting_change(l) {
+                return 0;
+            }
+            apply_theme_change_from_state();
             0
         }
         WM_AUDIO_EVENT => {
@@ -5064,57 +5492,59 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             0
         }
         WM_AUDIO_VOL_CHANGED => {
-            let st = &mut *STATE;
-            let vol = ((w >> 1) as u32).min(100);
-            let muted = (w & 1) != 0;
-            let is_self = l != 0;
-            let sel_is_def = st.selected_is_default_device();
-            let dragging_master = matches!(st.drag, Some((DragTarget::Master, _)));
-            if st.agc_state.active {
-                st.agc_muted = muted;
-                if !is_self {
-                    st.resync_agc_baseline();
+            let _ = with_state_mut(|st| {
+                let vol = ((w >> 1) as u32).min(100);
+                let muted = (w & 1) != 0;
+                let is_self = l != 0;
+                let sel_is_def = st.selected_is_default_device();
+                let dragging_master = matches!(st.drag, Some((DragTarget::Master, _)));
+                if st.agc_state.active {
+                    st.agc_muted = muted;
+                    if !is_self {
+                        st.resync_agc_baseline();
+                    }
                 }
-            }
-            let disp_vol = if st.agc_state.active && st.agc_state.boost_applied {
-                (st.agc_state.base_scalar * 100.0).round() as u32
-            } else {
-                vol
-            };
-            st.default_vol = disp_vol;
-            st.default_muted = muted;
-            if sel_is_def && !dragging_master {
-                st.master_vol = disp_vol;
-                st.master_muted = muted;
-                if IsWindowVisible(st.popup_hwnd) != 0 {
-                    InvalidateRect(st.popup_hwnd, ptr::null(), 0);
-                }
-            }
-            st.update_tray_icon(false);
-            if !is_self && st.cfg.osd_react_all {
-                let fallback = if st.cfg.language == AppLang::En {
-                    "Audio"
+                let disp_vol = if st.agc_state.active && st.agc_state.boost_applied {
+                    (st.agc_state.base_scalar * 100.0).round() as u32
                 } else {
-                    "Аудио"
+                    vol
                 };
-                let def_name = st
-                    .devices
-                    .iter()
-                    .find(|d| d.is_default)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or(fallback);
-                let txt = format_tray_tooltip(def_name, disp_vol, muted, st.cfg.language);
-                st.show_osd(&txt);
-            }
+                st.default_vol = disp_vol;
+                st.default_muted = muted;
+                if sel_is_def && !dragging_master {
+                    st.master_vol = disp_vol;
+                    st.master_muted = muted;
+                    if IsWindowVisible(st.popup_hwnd) != 0 {
+                        InvalidateRect(st.popup_hwnd, ptr::null(), 0);
+                    }
+                }
+                st.update_tray_icon(false);
+                if !is_self && st.cfg.osd_react_all {
+                    let fallback = if st.cfg.language == AppLang::En {
+                        "Audio"
+                    } else {
+                        "Аудио"
+                    };
+                    let def_name = st
+                        .devices
+                        .iter()
+                        .find(|d| d.is_default)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or(fallback);
+                    let txt = format_tray_tooltip(def_name, disp_vol, muted, st.cfg.language);
+                    st.show_osd(&txt);
+                }
+            });
             flush_pending_win32_from_state();
             0
         }
         WM_SHOW_MIXER => {
-            let vis = IsWindowVisible((*STATE).popup_hwnd) != 0;
-            if vis {
-                SetForegroundWindow((*STATE).popup_hwnd);
-            } else {
-                open_popup_from_state(false);
+            if let Some(pop_hwnd) = with_state_ref(|st| st.popup_hwnd) {
+                if IsWindowVisible(pop_hwnd) != 0 {
+                    SetForegroundWindow(pop_hwnd);
+                } else {
+                    open_popup_from_state(false);
+                }
             }
             0
         }
@@ -5123,8 +5553,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             if ev == WM_LBUTTONUP {
                 toggle_popup_from_state(true);
             } else if ev == WM_MBUTTONUP {
-                let st = &mut *STATE;
-                match audio::toggle_master_mute(None) {
+                let _ = with_state_mut(|st| match audio::toggle_master_mute(None) {
                     Ok(m) => {
                         st.default_muted = m;
                         if st.agc_state.active {
@@ -5137,20 +5566,13 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                             }
                         }
                         st.update_tray_icon(false);
-                        let txt = if st.cfg.language == AppLang::En {
-                            if m { "Muted" } else { "Unmuted" }
-                        } else if m {
-                            "Без звука"
-                        } else {
-                            "Звук вкл"
-                        };
-                        st.show_osd(txt);
+                        st.show_osd(fmt_mute_state(m, st.cfg.language));
                     }
                     Err(e) => {
                         crate::config::append_log(&format!("[ERROR] tray middle-click mute: 0x{e:08X}"));
                         st.show_osd_force(if st.cfg.language == AppLang::En { "Mute failed" } else { "Ошибка Mute" });
                     }
-                }
+                });
                 flush_pending_win32_from_state();
             } else if ev == WM_RBUTTONUP {
                 show_menu_from_state();
@@ -5161,14 +5583,14 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             let cmd = w & 0xFFFF;
             if cmd == CMD_SETTINGS || cmd == CMD_HOTKEY_CONFLICTS {
                 hide_popup_from_state();
-                let (cfg_clone, failures) = {
-                    let st = &*STATE;
+                if let Some((cfg_clone, failures)) = with_state_ref(|st| {
                     (st.cfg.clone(), st.hotkey_failures.clone())
-                };
-                if cmd == CMD_HOTKEY_CONFLICTS {
-                    settings_ui::open_settings_on_tab(cfg_clone, settings_ui::SettingsTab::Hotkeys, failures, on_settings_saved, on_settings_closed, on_preview_osd);
-                } else {
-                    settings_ui::open_settings_on_tab(cfg_clone, settings_ui::SettingsTab::General, failures, on_settings_saved, on_settings_closed, on_preview_osd);
+                }) {
+                    if cmd == CMD_HOTKEY_CONFLICTS {
+                        settings_ui::open_settings_on_tab(cfg_clone, settings_ui::SettingsTab::Hotkeys, failures, on_settings_saved, on_settings_closed, on_preview_osd);
+                    } else {
+                        settings_ui::open_settings_on_tab(cfg_clone, settings_ui::SettingsTab::General, failures, on_settings_saved, on_settings_closed, on_preview_osd);
+                    }
                 }
             } else if cmd == CMD_OPEN_MIXER {
                 toggle_popup_from_state(false);
@@ -5176,11 +5598,11 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                 settings_ui::close_settings_if_open();
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             } else {
-                let shell_act = {
-                    let st = &mut *STATE;
+                let shell_act = with_state_mut(|st| {
                     let dev_ids: Vec<String> = st.devices.iter().map(|d| d.id.clone()).collect();
                     st.handle_menu_cmd(cmd, &dev_ids)
-                };
+                })
+                .flatten();
                 flush_pending_win32_from_state();
                 if let Some(act) = shell_act {
                     run_shell_action(act);
@@ -5193,10 +5615,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             if id == HK_OPEN_MIXER {
                 toggle_popup_from_state(false);
             } else {
-                {
-                    let st = &mut *STATE;
-                    st.handle_hotkey(id);
-                }
+                let _ = with_state_mut(|st| st.handle_hotkey(id));
                 flush_pending_win32_from_state();
             }
             0
@@ -5206,162 +5625,185 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
                 KillTimer(hwnd, TIMER_SMOKE_EXIT);
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             } else if w == TIMER_DEBOUNCE_SAVE {
-                let st = &mut *STATE;
-                st.flush_debounced_save();
+                let _ = with_state_mut(|st| st.flush_debounced_save());
             } else if w == TIMER_AGC {
-                {
-                    let st = &mut *STATE;
-                    st.tick_agc();
-                }
+                let _ = with_state_mut(|st| st.tick_agc());
                 flush_pending_win32_from_state();
             } else if w == TIMER_AUDIO_COALESCE {
-                let st = &mut *STATE;
-                if st.drag.is_some() || st.active_edit.is_some() || st.pressed_idx.is_some() {
-                    SetTimer(hwnd, TIMER_AUDIO_COALESCE, 150, ptr::null_mut());
-                    return 0;
-                }
-                KillTimer(hwnd, TIMER_AUDIO_COALESCE);
-                let mask = st.pending_audio_events.swap(0, Ordering::AcqRel);
-                let vis = IsWindowVisible(st.popup_hwnd) != 0;
-                if mask & (AUDIO_EV_DEVICES | AUDIO_EV_DEFAULT) != 0 {
-                    if mask & AUDIO_EV_DEFAULT != 0 {
-                        if let Some(ref mut watcher) = st.audio_watcher {
-                            watcher.rebind_endpoint();
-                        }
-                        st.selected_dev_id = None;
+                let Some((mask, vis, last_sw_tick, last_sw_id)) = with_state_mut(|st| {
+                    if st.drag.is_some() || st.active_edit.is_some() || st.pressed_idx.is_some() {
+                        SetTimer(hwnd, TIMER_AUDIO_COALESCE, 150, ptr::null_mut());
+                        return None;
                     }
-                    st.refresh_audio(vis);
-                    if mask & AUDIO_EV_DEFAULT != 0 {
-                        let def_now = st
-                            .devices
-                            .iter()
-                            .find(|d| d.is_default)
-                            .map(|d| (d.id.clone(), d.name.clone()));
-                        if let Some((new_id, new_name)) = def_now {
-                            let changed = st
-                                .last_synced_output_id
-                                .as_deref()
-                                .map(|prev| !eq_dev_id(prev, &new_id))
-                                .unwrap_or(true);
-                            st.last_synced_output_id = Some(new_id.clone());
-                            if changed && st.cfg.sync_mic_on_external_switch {
-                                let mic_res = audio::sync_linked_mic(&new_id, &st.cfg.device_mics);
-                                if matches!(
-                                    mic_res,
-                                    audio::MicSyncResult::Switched(_)
-                                        | audio::MicSyncResult::OfflineOrFailed { .. }
-                                ) {
-                                    st.show_osd(&format_switch_osd(&new_name, &mic_res, st.cfg.language));
+                    KillTimer(hwnd, TIMER_AUDIO_COALESCE);
+                    Some((
+                        st.pending_audio_events.swap(0, Ordering::AcqRel),
+                        IsWindowVisible(st.popup_hwnd) != 0,
+                        st.last_self_switch_tick,
+                        st.last_self_switch_id.clone(),
+                    ))
+                })
+                .flatten() else {
+                    return 0;
+                };
+                let now_ev = GetTickCount64();
+                // Verify actual default endpoint in Windows outside STATE borrow so external switch inside 350 ms is never dropped.
+                let skip_self_default = (mask & AUDIO_EV_DEVICES) == 0
+                    && (mask & AUDIO_EV_DEFAULT) != 0
+                    && now_ev.saturating_sub(last_sw_tick) < 350
+                    && eq_opt_dev_id(audio::get_default_playback_device_id().as_deref(), last_sw_id.as_deref());
+                let pending_mic_sync = with_state_mut(|st| {
+                    let mut mic_sync: Option<(String, String, Vec<crate::config::DeviceMicLink>, AppLang)> = None;
+                    let did_dev_refresh = (mask & (AUDIO_EV_DEVICES | AUDIO_EV_DEFAULT) != 0) && !skip_self_default;
+                    if did_dev_refresh {
+                        if mask & AUDIO_EV_DEFAULT != 0 {
+                            if let Some(ref mut watcher) = st.audio_watcher {
+                                watcher.rebind_endpoint();
+                            }
+                            st.selected_dev_id = None;
+                        }
+                        st.refresh_audio(vis);
+                        if mask & AUDIO_EV_DEFAULT != 0 {
+                            let def_now = st
+                                .devices
+                                .iter()
+                                .find(|d| d.is_default)
+                                .map(|d| (d.id.clone(), d.name.clone()));
+                            if let Some((new_id, new_name)) = def_now {
+                                let changed = st
+                                    .last_synced_output_id
+                                    .as_deref()
+                                    .map(|prev| !eq_dev_id(prev, &new_id))
+                                    .unwrap_or(true);
+                                st.last_synced_output_id = Some(new_id.clone());
+                                if changed && st.cfg.sync_mic_on_external_switch {
+                                    mic_sync = Some((new_id, new_name, st.cfg.device_mics.clone(), st.cfg.language));
                                 }
                             }
                         }
-                    }
-                    if mask & AUDIO_EV_DEFAULT != 0 && vis {
-                        let bind_id = if st.agc_state.active && !st.agc_state.device_id.is_empty() {
-                            Some(st.agc_state.device_id.clone())
-                        } else {
-                            st.selected_dev_id.clone()
-                        };
-                        if let Some(ref mut watcher) = st.audio_watcher {
-                            watcher.rebind_sessions(bind_id.as_deref());
-                        }
-                    }
-                    if vis {
-                        st.resize_popup_for_content();
-                        InvalidateRect(st.popup_hwnd, ptr::null(), 0);
-                    }
-                } else if mask & AUDIO_EV_SESSIONS != 0 && (vis || st.agc_state.active) {
-                    if st.agc_state.active {
-                        let agc_dev = st.agc_state.device_id.clone();
-                        if let Some(ref mut lvl) = st.session_leveler {
-                            if eq_dev_id(&lvl.device_id, &agc_dev) {
-                                let _ = lvl.refresh_sessions(&st.cfg);
+                        if mask & AUDIO_EV_DEFAULT != 0 && vis {
+                            let bind_id = if st.agc_state.active && !st.agc_state.device_id.is_empty() {
+                                Some(st.agc_state.device_id.clone())
+                            } else {
+                                st.selected_dev_id.clone()
+                            };
+                            if let Some(ref mut watcher) = st.audio_watcher {
+                                watcher.rebind_sessions(bind_id.as_deref());
                             }
                         }
-                    }
-                    if vis {
-                        let dev_id_snap = st.selected_dev_id.clone();
-                        let dev_ref = dev_id_snap.as_deref();
-                        if let Ok(new_sess) = audio::list_sessions(dev_ref, &st.cfg) {
-                            st.sessions = new_sess;
-                            st.apply_session_display_vols();
-                            st.drag_cache = DragCache::build(dev_ref);
+                        if vis {
                             st.resize_popup_for_content();
                             InvalidateRect(st.popup_hwnd, ptr::null(), 0);
                         }
                     }
+                    if mask & AUDIO_EV_SESSIONS != 0 && (vis || st.agc_state.active) {
+                        if st.agc_state.active {
+                            let agc_dev = st.agc_state.device_id.clone();
+                            if let Some(ref mut lvl) = st.session_leveler {
+                                if eq_dev_id(&lvl.device_id, &agc_dev) {
+                                    let _ = lvl.refresh_sessions(&st.cfg);
+                                }
+                            }
+                        }
+                        if vis && !did_dev_refresh {
+                            let dev_id_snap = st.selected_dev_id.clone();
+                            let dev_ref = dev_id_snap.as_deref();
+                            if let Ok(new_sess) = audio::list_sessions(dev_ref, &st.cfg) {
+                                st.sessions = new_sess;
+                                st.apply_session_display_vols();
+                                st.drag_cache = DragCache::build(dev_ref);
+                                st.resize_popup_for_content();
+                                InvalidateRect(st.popup_hwnd, ptr::null(), 0);
+                            }
+                        }
+                    }
+                    mic_sync
+                })
+                .flatten();
+                if let Some((new_id, new_name, device_mics, lang)) = pending_mic_sync {
+                    let mic_res = audio::sync_linked_mic(&new_id, &device_mics);
+                    if matches!(
+                        mic_res,
+                        audio::MicSyncResult::Switched(_)
+                            | audio::MicSyncResult::OfflineOrFailed { .. }
+                    ) {
+                        let _ = with_state_mut(|st| {
+                            st.show_osd(&format_switch_osd(&new_name, &mic_res, lang));
+                        });
+                    }
                 }
             } else if w == TIMER_POPUP_SYNC {
-                let st = &mut *STATE;
-                if IsWindowVisible(st.popup_hwnd) == 0 {
-                    KillTimer(hwnd, TIMER_POPUP_SYNC);
-                } else if st.drag.is_none() && st.active_edit.is_none() && st.pressed_idx.is_none() {
-                    let dev_id_snap = st.selected_dev_id.clone();
-                    let dev_ref = dev_id_snap.as_deref();
-                    let def_id = st.devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
-                    let sel_is_def = eq_opt_dev_id(dev_ref, def_id.as_deref()) || def_id.is_none();
-                    let new_sess = audio::list_sessions(dev_ref, &st.cfg).ok();
-                    let new_master = audio::get_master_volume_mute(dev_ref).ok();
-                    let mut changed = false;
-                    let mut sess_struct_changed = false;
-                    if let Some(mut ns) = new_sess {
-                        if let Some(ref mut lvl) = st.session_leveler {
-                            if eq_opt_dev_id(dev_ref, Some(lvl.device_id.as_str())) {
-                                lvl.sync_live_user_vols();
-                                for s in &mut ns {
-                                    if let Some(v) = lvl.user_volume_pct(&s.key) {
-                                        s.volume = v;
+                let _ = with_state_mut(|st| {
+                    if IsWindowVisible(st.popup_hwnd) == 0 {
+                        KillTimer(hwnd, TIMER_POPUP_SYNC);
+                    } else if st.drag.is_none() && st.active_edit.is_none() && st.pressed_idx.is_none() {
+                        let dev_id_snap = st.selected_dev_id.clone();
+                        let dev_ref = dev_id_snap.as_deref();
+                        let def_id = st.devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
+                        let sel_is_def = eq_opt_dev_id(dev_ref, def_id.as_deref()) || def_id.is_none();
+                        let new_sess = audio::list_sessions(dev_ref, &st.cfg).ok();
+                        let new_master = audio::get_master_volume_mute(dev_ref).ok();
+                        let mut changed = false;
+                        let mut sess_struct_changed = false;
+                        if let Some(mut ns) = new_sess {
+                            if let Some(ref mut lvl) = st.session_leveler {
+                                if eq_opt_dev_id(dev_ref, Some(lvl.device_id.as_str())) {
+                                    lvl.sync_live_user_vols();
+                                    for s in &mut ns {
+                                        if let Some(v) = lvl.user_volume_pct(&s.key) {
+                                            s.volume = v;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if ns != st.sessions {
-                            if ns.len() != st.sessions.len()
-                                || ns.iter().zip(st.sessions.iter()).any(|(a, b)| a.key != b.key)
-                            {
-                                sess_struct_changed = true;
+                            if ns != st.sessions {
+                                if ns.len() != st.sessions.len()
+                                    || ns.iter().zip(st.sessions.iter()).any(|(a, b)| a.key != b.key)
+                                {
+                                    sess_struct_changed = true;
+                                }
+                                st.sessions = ns;
+                                changed = true;
                             }
-                            st.sessions = ns;
-                            changed = true;
                         }
-                    }
-                    if let Some((nv, nm)) = new_master {
-                        let on_boosted_agc = st.agc_state.active
-                            && st.agc_state.boost_applied
-                            && eq_opt_dev_id(dev_ref, Some(st.agc_state.device_id.as_str()));
-                        if nm != st.master_muted {
-                            st.master_muted = nm;
-                            if sel_is_def {
-                                st.default_muted = nm;
-                                if st.agc_state.active {
-                                    st.agc_muted = nm;
+                        if let Some((nv, nm)) = new_master {
+                            let on_boosted_agc = st.agc_state.active
+                                && st.agc_state.boost_applied
+                                && eq_opt_dev_id(dev_ref, Some(st.agc_state.device_id.as_str()));
+                            if nm != st.master_muted {
+                                st.master_muted = nm;
+                                if sel_is_def {
+                                    st.default_muted = nm;
+                                    if st.agc_state.active {
+                                        st.agc_muted = nm;
+                                    }
+                                }
+                                st.update_tray_icon(false);
+                                changed = true;
+                            }
+                            if !on_boosted_agc && nv != st.master_vol {
+                                st.master_vol = nv;
+                                if sel_is_def {
+                                    st.default_vol = nv;
+                                }
+                                st.update_tray_icon(false);
+                                changed = true;
+                            }
+                        }
+                        if sess_struct_changed {
+                            if let Some(ref mut lvl) = st.session_leveler {
+                                if eq_opt_dev_id(dev_ref, Some(lvl.device_id.as_str())) {
+                                    let _ = lvl.refresh_sessions(&st.cfg);
                                 }
                             }
-                            st.update_tray_icon(false);
-                            changed = true;
+                            st.drag_cache = DragCache::build(dev_ref);
+                            st.resize_popup_for_content();
                         }
-                        if !on_boosted_agc && nv != st.master_vol {
-                            st.master_vol = nv;
-                            if sel_is_def {
-                                st.default_vol = nv;
-                            }
-                            st.update_tray_icon(false);
-                            changed = true;
+                        if changed {
+                            InvalidateRect(st.popup_hwnd, ptr::null(), 0);
                         }
                     }
-                    if sess_struct_changed {
-                        if let Some(ref mut lvl) = st.session_leveler {
-                            if dev_ref == Some(lvl.device_id.as_str()) {
-                                let _ = lvl.refresh_sessions(&st.cfg);
-                            }
-                        }
-                        st.drag_cache = DragCache::build(dev_ref);
-                        st.resize_popup_for_content();
-                    }
-                    if changed {
-                        InvalidateRect(st.popup_hwnd, ptr::null(), 0);
-                    }
-                }
+                });
             }
             flush_pending_win32_from_state();
             0
@@ -5370,25 +5812,31 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
             KillTimer(hwnd, TIMER_AUDIO_COALESCE);
             KillTimer(hwnd, TIMER_POPUP_SYNC);
             settings_ui::close_settings_if_open();
-            let (popup_hwnd, osd_hwnd) = {
-                let st = &mut *STATE;
+            let Some((popup_hwnd, osd_hwnd)) = with_state_mut(|st| {
                 st.pending_win32 = PendingWin32Ops::default();
                 st.commit_edit();
                 st.flush_debounced_save();
-                st.disable_agc(true);
+                st.disable_agc(true, true);
                 if let Some(ref mut watcher) = st.audio_watcher {
                     watcher.stop();
                 }
                 st.audio_watcher = None;
-                st.unregister_hotkeys();
+                if !SMOKE_MODE.load(Ordering::Acquire) {
+                    st.unregister_hotkeys();
+                }
                 let pop = st.popup_hwnd;
                 let osd = st.osd_hwnd;
                 st.popup_hwnd = ptr::null_mut();
                 st.osd_hwnd = ptr::null_mut();
                 (pop, osd)
+            }) else {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
             };
-            let nid = NotifyIconDataW::new(hwnd, 1, 0, 0, ptr::null_mut(), [0; 128]);
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !SMOKE_MODE.load(Ordering::Acquire) {
+                let nid = NotifyIconDataW::new(hwnd, 1, 0, 0, ptr::null_mut(), [0; 128]);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
             if !popup_hwnd.is_null() {
                 DestroyWindow(popup_hwnd);
             }
@@ -5403,14 +5851,97 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l
 }
 
 unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
-    if STATE.is_null() {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if state_is_none() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    if state_is_borrowed() {
+        match msg {
+            WM_PAINT => {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                PostMessageW(hwnd, WM_APP_DEFERRED_REPAINT, 0, 0);
+                return 0;
+            }
+            WM_CLOSE => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            WM_ACTIVATE => {
+                if (w & 0xFFFF) == 0 {
+                    PostMessageW(hwnd, WM_APP_DEFERRED_DEACTIVATE, 0, 0);
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                PostMessageW(hwnd, WM_LBUTTONUP, w, l);
+                return 0;
+            }
+            WM_DPICHANGED => {
+                if l != 0 {
+                    if STATE_SUPPRESS_DPI.get() {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else {
+                        STATE_DEFERRED_POPUP_DPI.set(Some(*(l as *const Rect)));
+                        PostMessageW(hwnd, WM_APP_DEFERRED_DPI, 0, 0);
+                    }
+                }
+                return 0;
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
     match msg {
-        WM_ERASEBKGND => 1,
+        WM_APP_DEFERRED_REPAINT => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_APP_DEFERRED_DEACTIVATE => {
+            if IsWindowVisible(hwnd) != 0 && GetForegroundWindow() != hwnd {
+                let _ = with_state_mut(|st| st.last_deactivate_tick = GetTickCount64());
+                hide_popup_from_state();
+            }
+            0
+        }
+        WM_APP_DEFERRED_DPI => {
+            if let Some(nr) = STATE_DEFERRED_POPUP_DPI.take() {
+                if STATE_SUPPRESS_DPI.get() {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                } else if let Some((x, y, pw, ph)) = with_state_ref(|st| {
+                    let (wa, h_mon) = monitor_work_area_and_handle_for_point(Point {
+                        x: nr.left,
+                        y: nr.top,
+                    })
+                    .unwrap_or_else(|| monitor_work_area_and_handle(st.cfg.selected_screen_index));
+                    let (pw, ph) = st.popup_layout_dims_for_monitor(wa, h_mon);
+                    let px = nr.left.clamp(wa.left, (wa.right - pw).max(wa.left));
+                    let py = nr.top.clamp(wa.top, (wa.bottom - ph).max(wa.top));
+                    (px, py, pw, ph)
+                }) {
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        x,
+                        y,
+                        pw,
+                        ph,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_PAINT => {
-            let st = &mut *STATE;
-            st.draw_popup();
+            warm_popup_icons_outside_borrow(hwnd);
+            let _ = with_state_mut(|st| st.draw_popup());
             0
         }
         WM_CLOSE => {
@@ -5419,12 +5950,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
         }
         WM_DPICHANGED => {
             if l != 0 {
-                if (*STATE).suppress_dpi_resize {
+                if STATE_SUPPRESS_DPI.get() {
                     InvalidateRect(hwnd, ptr::null(), 0);
                 } else {
                     let nr = &*(l as *const Rect);
-                    let (x, y, w, h) = {
-                        let st = &*STATE;
+                    if let Some((x, y, pw, ph)) = with_state_ref(|st| {
                         let (wa, h_mon) = monitor_work_area_and_handle_for_point(Point {
                             x: nr.left,
                             y: nr.top,
@@ -5434,141 +5964,149 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         let px = nr.left.clamp(wa.left, (wa.right - pw).max(wa.left));
                         let py = nr.top.clamp(wa.top, (wa.bottom - ph).max(wa.top));
                         (px, py, pw, ph)
-                    };
-                    SetWindowPos(
-                        hwnd,
-                        ptr::null_mut(),
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                    }) {
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            x,
+                            y,
+                            pw,
+                            ph,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                 }
             }
             0
         }
         WM_ACTIVATE => {
             if (w & 0xFFFF) == 0 && IsWindowVisible(hwnd) != 0 {
-                (*STATE).last_deactivate_tick = GetTickCount64();
+                let _ = with_state_mut(|st| st.last_deactivate_tick = GetTickCount64());
                 hide_popup_from_state();
             }
             0
         }
         WM_CAPTURECHANGED => {
-            let st = &mut *STATE;
-            match st.drag {
-                Some((DragTarget::WindowMove(_, _), _)) => {
-                    if st.cfg.remember_last_position {
-                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                            crate::config::append_log(&format!("[ERROR] save_config on capture changed: {e}"));
+            let _ = with_state_mut(|st| {
+                match st.drag {
+                    Some((DragTarget::WindowMove(_, _), _)) => {
+                        if st.cfg.remember_last_position {
+                            if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                                crate::config::append_log(&format!("[ERROR] save_config on capture changed: {e}"));
+                            }
                         }
                     }
-                }
-                Some((DragTarget::WindowResize { .. }, _)) => {
-                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                        crate::config::append_log(&format!("[ERROR] save_config on resize capture changed: {e}"));
-                    }
-                }
-                Some((DragTarget::AgcTarget, _)) => {
-                    if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                        crate::config::append_log(&format!("[ERROR] save_config agc target capture: {e}"));
-                    }
-                }
-                Some((DragTarget::Master, _)) => {
-                    st.resync_agc_baseline();
-                }
-                Some((DragTarget::Scrub { ref target, moved: true, .. }, _)) => match target {
-                    EditTarget::AgcTargetDb
-                    | EditTarget::AgcAttackMs
-                    | EditTarget::AgcReleaseMs
-                    | EditTarget::AgcMaxBoostDb => {
+                    Some((DragTarget::WindowResize { .. }, _)) => {
                         if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
-                            crate::config::append_log(&format!("[ERROR] save_config scrub capture: {e}"));
+                            crate::config::append_log(&format!("[ERROR] save_config on resize capture changed: {e}"));
                         }
                     }
-                    EditTarget::MasterVol => {
+                    Some((DragTarget::AgcTarget, _)) => {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config agc target capture: {e}"));
+                        }
+                    }
+                    Some((DragTarget::Master, _)) => {
                         st.resync_agc_baseline();
+                        st.update_tray_icon(false);
                     }
-                    EditTarget::SessionVol(_) => {}
-                },
-                _ => {}
-            }
-            st.drag = None;
-            st.pressed_idx = None;
+                    Some((DragTarget::Scrub { ref target, moved: true, .. }, _)) => match target {
+                        EditTarget::AgcTargetDb
+                        | EditTarget::AgcAttackMs
+                        | EditTarget::AgcReleaseMs
+                        | EditTarget::AgcMaxBoostDb => {
+                            if let Err(e) = save_config(&ini_path_next_to_exe(), &st.cfg) {
+                                crate::config::append_log(&format!("[ERROR] save_config scrub capture: {e}"));
+                            }
+                        }
+                        EditTarget::MasterVol => {
+                            st.resync_agc_baseline();
+                            st.update_tray_icon(false);
+                        }
+                        EditTarget::SessionVol(_) => {}
+                    },
+                    _ => {}
+                }
+                st.drag = None;
+                st.pressed_idx = None;
+            });
+            flush_pending_win32_from_state();
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_SETCURSOR => {
             if (l as u32 & 0xFFFF) == HTCLIENT {
-                let st = &*STATE;
                 let mut pt = Point::default();
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
                 let mut cr = Rect::default();
                 GetClientRect(hwnd, &mut cr);
-                let s = st.dpi_scale(hwnd);
-                let border = ((6.0 * s).round() as i32).max(6);
-                let edge = detect_resize_edge(pt.x, pt.y, cr.right - cr.left, cr.bottom - cr.top, border);
-                let cid = if edge != 0 {
-                    match edge {
-                        e if e == (RESIZE_LEFT | RESIZE_TOP) || e == (RESIZE_RIGHT | RESIZE_BOTTOM) => IDC_SIZENWSE,
-                        e if e == (RESIZE_RIGHT | RESIZE_TOP) || e == (RESIZE_LEFT | RESIZE_BOTTOM) => IDC_SIZENESW,
-                        e if (e & (RESIZE_LEFT | RESIZE_RIGHT)) != 0 => IDC_SIZEWE,
-                        _ => IDC_SIZENS,
-                    }
-                } else if matches!(st.drag, Some((DragTarget::Scrub { .. }, _))) {
-                    IDC_SIZEWE
-                } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
-                    let is_editing_this = st.active_edit.as_ref().map(|e| match (&e.target, &hit.kind) {
-                        (EditTarget::MasterVol, HitKind::MasterVolInput) => true,
-                        (EditTarget::SessionVol(a), HitKind::SessionVolInput(b)) => a == b,
-                        (EditTarget::AgcTargetDb, HitKind::AgcTargetInput) => true,
-                        (EditTarget::AgcAttackMs, HitKind::AgcAttackInput) => true,
-                        (EditTarget::AgcReleaseMs, HitKind::AgcReleaseInput) => true,
-                        (EditTarget::AgcMaxBoostDb, HitKind::AgcBoostInput) => true,
-                        _ => false,
-                    }).unwrap_or(false);
-                    match hit.kind {
-                        HitKind::HeaderDrag => IDC_SIZEALL,
-                        HitKind::AgcTargetInput
-                        | HitKind::AgcAttackInput
-                        | HitKind::AgcReleaseInput
-                        | HitKind::AgcBoostInput
-                        | HitKind::MasterVolInput
-                        | HitKind::SessionVolInput(_) => {
-                            if is_editing_this { IDC_IBEAM } else { IDC_SIZEWE }
+                let cid_opt = with_state_ref(|st| {
+                    let s = st.dpi_scale(hwnd);
+                    let border = ((6.0 * s).round() as i32).max(6);
+                    let edge = detect_resize_edge(pt.x, pt.y, cr.right - cr.left, cr.bottom - cr.top, border);
+                    if edge != 0 {
+                        match edge {
+                            e if e == (RESIZE_LEFT | RESIZE_TOP) || e == (RESIZE_RIGHT | RESIZE_BOTTOM) => IDC_SIZENWSE,
+                            e if e == (RESIZE_RIGHT | RESIZE_TOP) || e == (RESIZE_LEFT | RESIZE_BOTTOM) => IDC_SIZENESW,
+                            e if (e & (RESIZE_LEFT | RESIZE_RIGHT)) != 0 => IDC_SIZEWE,
+                            _ => IDC_SIZENS,
                         }
-                        HitKind::HeaderAgc
-                        | HitKind::HotkeyWarning
-                        | HitKind::OpenSoundCpl
-                        | HitKind::OpenDevicesTab
-                        | HitKind::AgcPreset(_)
-                        | HitKind::AgcTargetSlider
-                        | HitKind::HeaderSettings
-                        | HitKind::DevicePill(_)
-                        | HitKind::MasterMute
-                        | HitKind::MasterSlider
-                        | HitKind::SessionMute(_)
-                        | HitKind::SessionSlider(_)
-                        | HitKind::SessionScroll { .. } => IDC_HAND,
+                    } else if matches!(st.drag, Some((DragTarget::Scrub { .. }, _))) {
+                        IDC_SIZEWE
+                    } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                        let is_editing_this = st.active_edit.as_ref().map(|e| match (&e.target, &hit.kind) {
+                            (EditTarget::MasterVol, HitKind::MasterVolInput) => true,
+                            (EditTarget::SessionVol(a), HitKind::SessionVolInput(b)) => a == b,
+                            (EditTarget::AgcTargetDb, HitKind::AgcTargetInput) => true,
+                            (EditTarget::AgcAttackMs, HitKind::AgcAttackInput) => true,
+                            (EditTarget::AgcReleaseMs, HitKind::AgcReleaseInput) => true,
+                            (EditTarget::AgcMaxBoostDb, HitKind::AgcBoostInput) => true,
+                            _ => false,
+                        }).unwrap_or(false);
+                        match hit.kind {
+                            HitKind::HeaderDrag => IDC_SIZEALL,
+                            HitKind::AgcTargetInput
+                            | HitKind::AgcAttackInput
+                            | HitKind::AgcReleaseInput
+                            | HitKind::AgcBoostInput
+                            | HitKind::MasterVolInput
+                            | HitKind::SessionVolInput(_) => {
+                                if is_editing_this { IDC_IBEAM } else { IDC_SIZEWE }
+                            }
+                            HitKind::HeaderAgc
+                            | HitKind::HotkeyWarning
+                            | HitKind::OpenSoundCpl
+                            | HitKind::OpenDevicesTab
+                            | HitKind::AgcPreset(_)
+                            | HitKind::AgcTargetSlider
+                            | HitKind::HeaderSettings
+                            | HitKind::DevicePill(_)
+                            | HitKind::MasterMute
+                            | HitKind::MasterSlider
+                            | HitKind::SessionMute(_)
+                            | HitKind::SessionSlider(_)
+                            | HitKind::SessionScroll { .. } => IDC_HAND,
+                        }
+                    } else {
+                        IDC_ARROW
                     }
-                } else {
-                    IDC_ARROW
-                };
-                let hc = LoadCursorW(ptr::null_mut(), cid);
-                if !hc.is_null() {
-                    SetCursor(hc);
+                });
+                if let Some(cid) = cid_opt {
+                    let hc = LoadCursorW(ptr::null_mut(), cid);
+                    if !hc.is_null() {
+                        SetCursor(hc);
+                    }
+                    return 1;
                 }
-                return 1;
             }
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_KEYDOWN => {
             let mut should_hide = false;
-            {
-                let st = &mut *STATE;
+            let mut need_flush = false;
+            let _ = with_state_mut(|st| {
                 if let Some(ref mut ed) = st.active_edit {
                     let ctrl = GetKeyState(VK_CONTROL) < 0;
                     if w == VK_ESCAPE {
@@ -5576,6 +6114,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if w == VK_RETURN {
                         st.commit_edit();
+                        need_flush = true;
                     } else if w == VK_A && ctrl {
                         ed.select_all = true;
                         InvalidateRect(hwnd, ptr::null(), 0);
@@ -5628,11 +6167,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         ed.select_all = false;
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
-                    return 0;
-                }
-                if w == VK_ESCAPE {
+                } else if w == VK_ESCAPE {
                     should_hide = true;
                 }
+            });
+            if need_flush {
+                flush_pending_win32_from_state();
             }
             if should_hide {
                 hide_popup_from_state();
@@ -5640,26 +6180,26 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             0
         }
         WM_CHAR => {
-            let st = &mut *STATE;
-            if let Some(ref mut ed) = st.active_edit {
-                let allow_minus = matches!(ed.target, EditTarget::AgcTargetDb);
-                if let Some(ch) = char::from_u32(w as u32) {
-                    if ch.is_ascii_digit() || (allow_minus && ch == '-') {
-                        let mut buf = [0u8; 4];
-                        let s = ch.encode_utf8(&mut buf);
-                        ed.insert_str(s, allow_minus);
-                        InvalidateRect(hwnd, ptr::null(), 0);
+            let _ = with_state_mut(|st| {
+                if let Some(ref mut ed) = st.active_edit {
+                    let allow_minus = matches!(ed.target, EditTarget::AgcTargetDb);
+                    if let Some(ch) = char::from_u32(w as u32) {
+                        if ch.is_ascii_digit() || (allow_minus && ch == '-') {
+                            let mut buf = [0u8; 4];
+                            let s = ch.encode_utf8(&mut buf);
+                            ed.insert_str(s, allow_minus);
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
                     }
                 }
-            }
+            });
             0
         }
         WM_LBUTTONDOWN => {
             let x = (l as u32 & 0xFFFF) as i16 as i32;
             let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
             let mut need_capture = false;
-            {
-                let st = &mut *STATE;
+            let _ = with_state_mut(|st| {
                 let mut cr = Rect::default();
                 GetClientRect(hwnd, &mut cr);
                 let s = st.dpi_scale(hwnd);
@@ -5788,7 +6328,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         st.commit_edit();
                     }
                 }
-            }
+            });
             if need_capture {
                 SetCapture(hwnd);
             }
@@ -5796,8 +6336,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             0
         }
         WM_MOUSEMOVE => {
-            {
-                let st = &mut *STATE;
+            let _ = with_state_mut(|st| {
                 if !st.tracking_mouse {
                     let mut tme = TrackMouseEvent {
                         cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
@@ -5820,25 +6359,26 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
-            }
+            });
             flush_pending_win32_from_state();
             0
         }
         WM_MOUSELEAVE => {
-            let st = &mut *STATE;
-            st.tracking_mouse = false;
-            let mut changed = false;
-            if st.hover_idx.is_some() {
-                st.hover_idx = None;
-                changed = true;
-            }
-            if st.drag.is_none() && st.pressed_idx.is_some() {
-                st.pressed_idx = None;
-                changed = true;
-            }
-            if changed {
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
+            let _ = with_state_mut(|st| {
+                st.tracking_mouse = false;
+                let mut changed = false;
+                if st.hover_idx.is_some() {
+                    st.hover_idx = None;
+                    changed = true;
+                }
+                if st.drag.is_none() && st.pressed_idx.is_some() {
+                    st.pressed_idx = None;
+                    changed = true;
+                }
+                if changed {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            });
             0
         }
         WM_LBUTTONUP => {
@@ -5846,8 +6386,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
             let mut open_settings_tab: Option<(AppConfig, settings_ui::SettingsTab, Vec<String>)> = None;
             let mut open_sound_cpl = false;
-            let need_release = {
-                let st = &mut *STATE;
+            let mut pending_pill_switch: Option<(String, bool, Vec<crate::config::DeviceMicLink>, AppLang, String)> = None;
+            let need_release = with_state_mut(|st| {
                 let was_dragging = st.drag.is_some();
                 match st.drag {
                     Some((DragTarget::WindowMove(_, _), _)) => {
@@ -5869,6 +6409,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                     }
                     Some((DragTarget::Master, _)) => {
                         st.resync_agc_baseline();
+                        st.update_tray_icon(false);
                     }
                     Some((DragTarget::Scrub { ref target, moved, .. }, _)) => {
                         if !moved {
@@ -5888,6 +6429,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                                 }
                                 EditTarget::MasterVol => {
                                     st.resync_agc_baseline();
+                                    st.update_tray_icon(false);
                                 }
                                 EditTarget::SessionVol(_) => {}
                             }
@@ -5934,59 +6476,19 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                             }
                         }
                         HitKind::DevicePill(id) => {
-                            let mut switch_err = false;
-                            let mut mic_osd: Option<String> = None;
-                            if st.cfg.auto_switch_on_device_select {
-                                match audio::switch_output_and_linked_mic(&id, &st.cfg.device_mics) {
-                                    Ok(mic_res) => {
-                                        st.last_synced_output_id = Some(id.clone());
-                                        st.selected_dev_id = Some(id.clone());
-                                        if matches!(
-                                            mic_res,
-                                            audio::MicSyncResult::Switched(_)
-                                                | audio::MicSyncResult::OfflineOrFailed { .. }
-                                        ) {
-                                            let dname = st
-                                                .devices
-                                                .iter()
-                                                .find(|d| eq_dev_id(&d.id, &id))
-                                                .map(|d| d.name.clone())
-                                                .unwrap_or_else(|| id.clone());
-                                            mic_osd = Some(format_switch_osd(&dname, &mic_res, st.cfg.language));
-                                        }
-                                        if let Some(ref mut watcher) = st.audio_watcher {
-                                            watcher.rebind_endpoint();
-                                            let bind_id = if st.agc_state.active {
-                                                st.agc_state.device_id.as_str()
-                                            } else {
-                                                id.as_str()
-                                            };
-                                            watcher.rebind_sessions(Some(bind_id));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
-                                        switch_err = true;
-                                    }
-                                }
-                            } else {
-                                st.selected_dev_id = Some(id.clone());
-                                if let Some(ref mut watcher) = st.audio_watcher {
-                                    let bind_id = if st.agc_state.active {
-                                        st.agc_state.device_id.as_str()
-                                    } else {
-                                        id.as_str()
-                                    };
-                                    watcher.rebind_sessions(Some(bind_id));
-                                }
-                            }
-                            st.refresh_audio(true);
-                            st.resize_popup_for_content();
-                            if switch_err {
-                                st.show_osd_force(if st.cfg.language == AppLang::En { "Failed to switch device" } else { "Не удалось переключить устройство" });
-                            } else if let Some(txt) = mic_osd {
-                                st.show_osd(&txt);
-                            }
+                            let dname = st
+                                .devices
+                                .iter()
+                                .find(|d| eq_dev_id(&d.id, &id))
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| id.clone());
+                            pending_pill_switch = Some((
+                                id,
+                                st.cfg.auto_switch_on_device_select,
+                                st.cfg.device_mics.clone(),
+                                st.cfg.language,
+                                dname,
+                            ));
                         }
                         HitKind::MasterMute => {
                             let dev_snap = st.selected_dev_id.clone();
@@ -5994,7 +6496,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                             match audio::toggle_master_mute(dev_snap.as_deref()) {
                                 Ok(m) => {
                                     st.master_muted = m;
-                                    if dev_snap == def_id || def_id.is_none() {
+                                    if eq_opt_dev_id(dev_snap.as_deref(), def_id.as_deref()) || def_id.is_none() {
                                         st.default_muted = m;
                                         if st.agc_state.active {
                                             st.agc_muted = m;
@@ -6025,7 +6527,67 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
                 was_dragging
-            };
+            })
+            .unwrap_or(false);
+            // Invoke switch_output_and_linked_mic outside STATE borrow to prevent STA reentrant aliasing UB.
+            if let Some((id, auto_switch, device_mics, lang, dname)) = pending_pill_switch {
+                let sw_res = if auto_switch {
+                    Some(audio::switch_output_and_linked_mic(&id, &device_mics))
+                } else {
+                    None
+                };
+                let _ = with_state_mut(|st| {
+                    let mut switch_err = false;
+                    let mut mic_osd: Option<String> = None;
+                    match sw_res {
+                        Some(Ok(mic_res)) => {
+                            st.last_self_switch_tick = GetTickCount64();
+                            st.last_self_switch_id = Some(id.clone());
+                            st.last_synced_output_id = Some(id.clone());
+                            st.selected_dev_id = Some(id.clone());
+                            if matches!(
+                                mic_res,
+                                audio::MicSyncResult::Switched(_)
+                                    | audio::MicSyncResult::OfflineOrFailed { .. }
+                            ) {
+                                mic_osd = Some(format_switch_osd(&dname, &mic_res, lang));
+                            }
+                            if let Some(ref mut watcher) = st.audio_watcher {
+                                watcher.rebind_endpoint();
+                                let bind_id = if st.agc_state.active {
+                                    st.agc_state.device_id.as_str()
+                                } else {
+                                    id.as_str()
+                                };
+                                watcher.rebind_sessions(Some(bind_id));
+                            }
+                        }
+                        Some(Err(e)) => {
+                            crate::config::append_log(&format!("[ERROR] popup set_default_device {id}: 0x{e:08X}"));
+                            switch_err = true;
+                        }
+                        None => {
+                            st.selected_dev_id = Some(id.clone());
+                            if let Some(ref mut watcher) = st.audio_watcher {
+                                let bind_id = if st.agc_state.active {
+                                    st.agc_state.device_id.as_str()
+                                } else {
+                                    id.as_str()
+                                };
+                                watcher.rebind_sessions(Some(bind_id));
+                            }
+                        }
+                    }
+                    st.refresh_audio(true);
+                    st.resize_popup_for_content();
+                    if switch_err {
+                        st.show_osd_force(if lang == AppLang::En { "Failed to switch device" } else { "Не удалось переключить устройство" });
+                    } else if let Some(txt) = mic_osd {
+                        st.show_osd(&txt);
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                });
+            }
             flush_pending_win32_from_state();
             if let Some((cfg_clone, tab, failures)) = open_settings_tab {
                 hide_popup_from_state();
@@ -6038,8 +6600,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             0
         }
         WM_MOUSEWHEEL => {
-            let scrolled = {
-                let st = &mut *STATE;
+            let scrolled = with_state_mut(|st| {
                 if st.active_edit.is_some() {
                     st.commit_edit();
                 }
@@ -6150,7 +6711,9 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                     }
                 }
                 did_scroll
-            };
+            })
+            .unwrap_or(false);
+            flush_pending_win32_from_state();
             InvalidateRect(hwnd, ptr::null(), 0);
             if scrolled {
                 UpdateWindow(hwnd);
@@ -6162,49 +6725,78 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
 }
 
 unsafe extern "system" fn osd_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
-    if STATE.is_null() {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if msg == WM_DPICHANGED {
+        if l != 0 {
+            let nr = &*(l as *const Rect);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                nr.left,
+                nr.top,
+                (nr.right - nr.left).max(200),
+                (nr.bottom - nr.top).max(36),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        return 0;
+    }
+    if state_is_none() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    if state_is_borrowed() {
+        match msg {
+            WM_PAINT => {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                PostMessageW(hwnd, WM_APP_DEFERRED_REPAINT, 0, 0);
+                return 0;
+            }
+            WM_CLOSE => {
+                KillTimer(hwnd, TIMER_OSD_HIDE);
+                ShowWindow(hwnd, SW_HIDE);
+                PostMessageW(hwnd, WM_APP_DEFERRED_OSD_CLEAR, 0, 0);
+                return 0;
+            }
+            WM_TIMER => {
+                if w == TIMER_OSD_HIDE {
+                    KillTimer(hwnd, TIMER_OSD_HIDE);
+                    ShowWindow(hwnd, SW_HIDE);
+                    PostMessageW(hwnd, WM_APP_DEFERRED_OSD_CLEAR, 0, 0);
+                }
+                return 0;
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
     match msg {
-        WM_ERASEBKGND => 1,
+        WM_APP_DEFERRED_REPAINT => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_APP_DEFERRED_OSD_CLEAR => {
+            let _ = with_state_mut(|st| st.osd_preview_dark = None);
+            0
+        }
         WM_CLOSE => {
             KillTimer(hwnd, TIMER_OSD_HIDE);
             ShowWindow(hwnd, SW_HIDE);
-            if !STATE.is_null() {
-                (*STATE).osd_preview_dark = None;
-            }
-            0
-        }
-        WM_DPICHANGED => {
-            if l != 0 {
-                let nr = &*(l as *const Rect);
-                SetWindowPos(
-                    hwnd,
-                    ptr::null_mut(),
-                    nr.left,
-                    nr.top,
-                    (nr.right - nr.left).max(200),
-                    (nr.bottom - nr.top).max(36),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
+            let _ = with_state_mut(|st| st.osd_preview_dark = None);
             0
         }
         WM_PAINT => {
-            if !STATE.is_null() {
-                let st = &*STATE;
-                st.draw_osd();
-            }
+            let _ = with_state_mut(|st| st.draw_osd());
             0
         }
         WM_TIMER => {
             if w == TIMER_OSD_HIDE {
                 KillTimer(hwnd, TIMER_OSD_HIDE);
                 ShowWindow(hwnd, SW_HIDE);
-                if !STATE.is_null() {
-                    (*STATE).osd_preview_dark = None;
-                }
+                let _ = with_state_mut(|st| st.osd_preview_dark = None);
             }
             0
         }
@@ -6218,13 +6810,14 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
         crate::config::append_log(&format!("[ERROR] COM init failed 0x{e:08X}"));
         return 1;
     }
-    SMOKE_MODE.store(smoke_ms.is_some(), Ordering::SeqCst);
+    let is_smoke = smoke_ms.is_some();
+    SMOKE_MODE.store(is_smoke, Ordering::SeqCst);
 
     unsafe {
         let h_inst = GetModuleHandleW(ptr::null());
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
 
-        let tray_cls = wide("VolumeyRSTrayClass");
+        let tray_cls = wide(if is_smoke { "VolumeyRSSmokeTrayClass" } else { "VolumeyRSTrayClass" });
         let wc_tray = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -6241,7 +6834,7 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
         };
         RegisterClassExW(&wc_tray);
 
-        let pop_cls = wide("VolumeyRSPopupClass");
+        let pop_cls = wide(if is_smoke { "VolumeyRSSmokePopupClass" } else { "VolumeyRSPopupClass" });
         let wc_pop = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -6258,7 +6851,7 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
         };
         RegisterClassExW(&wc_pop);
 
-        let osd_cls = wide("VolumeyRSOsdClass");
+        let osd_cls = wide(if is_smoke { "VolumeyRSSmokeOsdClass" } else { "VolumeyRSOsdClass" });
         let wc_osd = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -6325,20 +6918,24 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             popup_hwnd,
             osd_hwnd,
             icons,
-            popup_dev_icons: HashMap::new(),
+            popup_dev_icons: Vec::new(),
             tray_dev_icon: None,
             light_taskbar: light_tb,
             dark_popup,
+            last_dwm_dark_popup: Some(dark_popup),
+            last_dwm_dark_osd: Some(dark_popup),
             cached_palette,
             fonts: FontCache::empty(),
             back_buf: BackBuffer::empty(),
             last_icon_key: (String::new(), String::new(), String::new(), 0, false, false, !light_tb, 0),
             last_tray_tip: String::new(),
-            taskbar_created_msg: tb_msg,
+            last_tray_ipc_tick: 0,
             devices: Vec::new(),
             sessions: Vec::new(),
             selected_dev_id: None,
             last_synced_output_id: None,
+            last_self_switch_tick: 0,
+            last_self_switch_id: None,
             default_vol: 0,
             default_muted: false,
             master_vol: 0,
@@ -6350,6 +6947,9 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             loopback_meter: None,
             session_leveler: None,
             agc_sess_refresh_tick: 0,
+            agc_reattach_attempts: 0,
+            agc_next_reattach_tick: 0,
+            agc_stable_since_tick: 0,
             last_agc_repaint_tick: 0,
             last_agc_tick_ms: 0,
             active_edit: None,
@@ -6371,24 +6971,41 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             hotkey_failures: Vec::new(),
             last_deactivate_tick: 0,
             dirty_save: false,
-            suppress_dpi_resize: false,
             pending_win32: PendingWin32Ops::default(),
         });
-        STATE = Box::into_raw(boxed);
-        let st = &mut *STATE;
-        st.refresh_audio(false);
-        st.last_synced_output_id = st
-            .devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.id.clone());
-        st.update_tray_icon(true);
-        st.register_hotkeys();
+        STATE_TRAY_HWND.set(tray_hwnd);
+        STATE_TASKBAR_MSG.set(tb_msg);
+        STATE_SUPPRESS_DPI.set(false);
+        STATE_DEFERRED_POPUP_DPI.set(None);
+        STATE.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                *g = Some(boxed);
+            }
+        });
+        let (dev_cnt, sess_cnt, hk_fail_cnt) = with_state_mut(|st| {
+            if open_on_start {
+                st.refresh_audio(false);
+            } else {
+                st.refresh_devices_only();
+            }
+            st.last_synced_output_id = st
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.id.clone());
+            if !is_smoke {
+                st.update_tray_icon(true);
+                st.register_hotkeys();
+            }
+            (st.devices.len(), st.sessions.len(), st.hotkey_failures.len())
+        })
+        .unwrap_or((0, 0, 0));
+        flush_pending_win32_from_state();
         crate::config::append_log(&format!(
             "[START] volumey-rs ready: devices={} sessions={} hotkey_failures={}",
-            st.devices.len(),
-            st.sessions.len(),
-            st.hotkey_failures.len()
+            dev_cnt,
+            sess_cnt,
+            hk_fail_cnt
         ));
 
         if let Some(ms) = smoke_ms {
@@ -6403,18 +7020,35 @@ pub fn run_tray(cfg: AppConfig, smoke_ms: Option<u32>, open_on_start: bool) -> i
             DispatchMessageW(&msg);
         }
 
-        let mut owned = Box::from_raw(STATE);
-        STATE = ptr::null_mut();
-        owned.flush_debounced_save();
-        owned.disable_agc(true);
-        if let Some(ref mut watcher) = owned.audio_watcher {
-            watcher.stop();
+        STATE_TRAY_HWND.set(ptr::null_mut());
+        STATE_TASKBAR_MSG.set(0);
+        STATE_SUPPRESS_DPI.set(false);
+        STATE_DEFERRED_POPUP_DPI.set(None);
+        STATE_DEFERRED_SAVE_CFG.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                *g = None;
+            }
+        });
+        STATE_DEFERRED_PREVIEW_CFG.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                *g = None;
+            }
+        });
+        if let Some(mut owned) = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+            owned.flush_debounced_save();
+            owned.disable_agc(true, true);
+            if let Some(ref mut watcher) = owned.audio_watcher {
+                watcher.stop();
+            }
+            owned.audio_watcher = None;
+            owned.fonts.destroy();
+            owned.back_buf.destroy();
+            owned.free_all_icons();
+            destroy_volume_icons(&mut owned.icons);
+            drop(owned);
         }
-        owned.audio_watcher = None;
-        owned.fonts.destroy();
-        owned.back_buf.destroy();
-        owned.free_all_icons();
-        destroy_volume_icons(&mut owned.icons);
+        crate::gdiplus::shutdown_gdiplus();
+        audio::cleanup_com_thread();
     }
     0
 }
@@ -6673,5 +7307,39 @@ mod tests {
             ),
             "Headset (mic offline)"
         );
+    }
+
+    #[test]
+    fn escape_menu_amp_and_case_insensitive_dev_id() {
+        let plain = escape_menu_amp("Speakers (Realtek Audio)");
+        assert!(matches!(plain, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(plain, "Speakers (Realtek Audio)");
+        assert_eq!(escape_menu_amp("Bang & Olufsen & Co"), "Bang && Olufsen && Co");
+        assert!(eq_opt_dev_id(Some("{0.0.0.00000000}.{ABCDEF}"), Some("{0.0.0.00000000}.{abcdef}")));
+        assert!(!eq_opt_dev_id(Some("a"), None));
+        assert!(eq_opt_dev_id(None, None));
+    }
+
+    #[test]
+    fn unlearned_est_scalar_and_agc_backoff_bounds() {
+        assert!(!should_write_unlearned_est_scalar(0.500, 0.501));
+        assert!(should_write_unlearned_est_scalar(0.503, 0.500));
+        assert_eq!(agc_reattach_backoff_ms(0), Some(500));
+        assert_eq!(agc_reattach_backoff_ms(1), Some(1000));
+        assert_eq!(agc_reattach_backoff_ms(2), Some(2000));
+        assert_eq!(agc_reattach_backoff_ms(3), Some(5000));
+        assert_eq!(agc_reattach_backoff_ms(4), Some(5000));
+        assert_eq!(agc_reattach_backoff_ms(5), None);
+    }
+
+    #[test]
+    fn state_refcell_reentrancy_returns_none_without_panic() {
+        STATE.with(|c| {
+            let _hold = c.borrow_mut();
+            assert!(state_is_borrowed());
+            assert!(with_state_mut(|_| 1u32).is_none());
+            assert!(with_state_ref(|_| 1u32).is_none());
+        });
+        assert!(!state_is_borrowed());
     }
 }

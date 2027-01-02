@@ -293,7 +293,7 @@ impl Rgb {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub bg: Rgb,
     pub card: Rgb,
@@ -350,19 +350,20 @@ impl Palette {
             let track = Rgb::new(72, 75, 86);
             let thumb_ring = Rgb::new(48, 50, 58);
             let header_btn_bg = Rgb::new(49, 50, 58);
+            let header_btn_hover = Rgb::new(66, 68, 78);
             let text_primary = Rgb::new(242, 244, 248);
             let accent_soft = ensure_dark_surface_text_contrast(card, accent, 0.24, text_primary);
             let card_selected = ensure_dark_surface_text_contrast(card, accent, 0.28, text_primary);
             let card_selected_hover = ensure_dark_surface_text_contrast(card, accent, 0.36, text_primary);
             let accent_text = ensure_accent_text_contrast(
                 accent,
-                &[accent_soft, card, card_selected, card_selected_hover],
+                &[accent_soft, card, card_selected, card_selected_hover, header_btn_bg, header_btn_hover],
                 true,
             );
             let slider_accent = ensure_slider_accent_contrast(raw_accent, track, thumb_ring, true);
             let text_dim = ensure_accent_text_contrast(
                 Rgb::new(166, 171, 184),
-                &[card, accent_soft, card_selected, header_btn_bg],
+                &[card, accent_soft, card_selected, header_btn_bg, header_btn_hover],
                 true,
             );
             let warning_text = ensure_accent_text_contrast(
@@ -370,7 +371,11 @@ impl Palette {
                 &[card, accent_soft],
                 true,
             );
-            let danger = Rgb::new(252, 138, 138);
+            let danger = ensure_accent_text_contrast(
+                Rgb::new(252, 138, 138),
+                &[card, header_btn_bg, header_btn_hover],
+                true,
+            );
             let danger_bg = Rgb::new(66, 26, 28);
             let danger_hover = Rgb::new(82, 32, 35);
             let danger_on_fill = best_text_on(danger);
@@ -400,7 +405,7 @@ impl Palette {
                 text_on_accent,
                 thumb_ring,
                 header_btn_bg,
-                header_btn_hover: Rgb::new(66, 68, 78),
+                header_btn_hover,
                 header_btn_pressed: Rgb::new(36, 38, 46),
                 scrollbar: Rgb::new(112, 116, 128),
             }
@@ -409,18 +414,20 @@ impl Palette {
             let track = Rgb::new(210, 214, 223);
             let thumb_ring = Rgb::new(255, 255, 255);
             let header_btn_bg = Rgb::new(234, 236, 242);
+            let header_btn_hover = Rgb::new(222, 226, 234);
+            let header_btn_pressed = Rgb::new(206, 212, 224);
             let accent_soft = blend_rgb(card, accent, 0.14);
             let card_selected = blend_rgb(card, accent, 0.11);
             let card_selected_hover = blend_rgb(card, accent, 0.18);
             let accent_text = ensure_accent_text_contrast(
                 accent,
-                &[accent_soft, card, card_selected, card_selected_hover],
+                &[accent_soft, card, card_selected, card_selected_hover, header_btn_bg, header_btn_hover],
                 false,
             );
             let slider_accent = ensure_slider_accent_contrast(accent, track, thumb_ring, false);
             let text_dim = ensure_accent_text_contrast(
                 Rgb::new(98, 103, 116),
-                &[card, accent_soft, card_selected, header_btn_bg],
+                &[card, accent_soft, card_selected, header_btn_bg, header_btn_hover, header_btn_pressed],
                 false,
             );
             let warning_text = ensure_accent_text_contrast(
@@ -458,8 +465,8 @@ impl Palette {
                 text_on_accent,
                 thumb_ring,
                 header_btn_bg,
-                header_btn_hover: Rgb::new(222, 226, 234),
-                header_btn_pressed: Rgb::new(206, 212, 224),
+                header_btn_hover,
+                header_btn_pressed,
                 scrollbar: Rgb::new(168, 174, 186),
             }
         }

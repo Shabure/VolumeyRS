@@ -1,4 +1,3 @@
-use crate::gdiplus::GpCanvas;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
@@ -311,6 +310,93 @@ pub(crate) fn monochrome_mask_byte_len(size: i32) -> usize {
     row_bytes * s
 }
 
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn dist_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= 1e-6 {
+        0.0
+    } else {
+        (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let proj_x = x1 + t * dx;
+    let proj_y = y1 + t * dy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+#[inline]
+fn source_over_premul(dst: u32, src_r: f32, src_g: f32, src_b: f32, sa: f32) -> u32 {
+    let sa = sa.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return dst;
+    }
+    if sa >= 0.999 {
+        return 0xFF00_0000
+            | ((src_r.round() as u32) << 16)
+            | ((src_g.round() as u32) << 8)
+            | (src_b.round() as u32);
+    }
+    let inv = 1.0 - sa;
+    let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+    let dr = ((dst >> 16) & 0xFF) as f32;
+    let dg = ((dst >> 8) & 0xFF) as f32;
+    let db = (dst & 0xFF) as f32;
+    let out_a = (sa + da * inv).clamp(0.0, 1.0);
+    let out_r = (src_r * sa + dr * inv).clamp(0.0, 255.0);
+    let out_g = (src_g * sa + dg * inv).clamp(0.0, 255.0);
+    let out_b = (src_b * sa + db * inv).clamp(0.0, 255.0);
+    ((out_a * 255.0).round() as u32) << 24
+        | ((out_r.round() as u32) << 16)
+        | ((out_g.round() as u32) << 8)
+        | (out_b.round() as u32)
+}
+
+/// Renders an anti-aliased red mute badge with white X cross directly into a 32-bit BGRA DIB.
+pub(crate) fn blend_muted_badge(px: &mut [u32], size: i32) {
+    let sz = size.max(1) as usize;
+    if px.len() < sz.saturating_mul(sz) {
+        return;
+    }
+    let s = sz as f32;
+    let r = (s * 0.28).max(4.0);
+    let cx = s - r - 0.5;
+    let cy = s - r - 0.5;
+    let hr = r * 0.45;
+    let half_stroke = (s * 0.08).max(1.3) * 0.5;
+    let aa = 0.75f32;
+    let x0 = (cx - r - aa - 1.0).floor().max(0.0) as usize;
+    let x1 = (cx + r + aa + 1.0).ceil().min(s) as usize;
+    let y0 = (cy - r - aa - 1.0).floor().max(0.0) as usize;
+    let y1 = (cy + r + aa + 1.0).ceil().min(s) as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = y * sz;
+        for x in x0..x1 {
+            let pxf = x as f32 + 0.5;
+            let d_circle = ((pxf - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let circle_cov = 1.0 - smoothstep(r - aa, r + aa, d_circle);
+            if circle_cov <= 0.001 {
+                continue;
+            }
+            let idx = row + x;
+            let mut c = source_over_premul(px[idx], 0xDC as f32, 0x26 as f32, 0x26 as f32, circle_cov);
+            let d1 = dist_to_segment(pxf, py, cx - hr, cy - hr, cx + hr, cy + hr);
+            let d2 = dist_to_segment(pxf, py, cx + hr, cy - hr, cx - hr, cy + hr);
+            let d_x = d1.min(d2);
+            let x_cov = (1.0 - smoothstep(half_stroke - 0.5, half_stroke + 0.5, d_x)) * circle_cov;
+            if x_cov > 0.001 {
+                c = source_over_premul(c, 255.0, 255.0, 255.0, x_cov);
+            }
+            px[idx] = c;
+        }
+    }
+}
+
 pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_void {
     if base_icon.is_null() {
         return ptr::null_mut();
@@ -357,19 +443,7 @@ pub fn make_muted_overlay_icon(base_icon: *mut c_void, size_px: i32) -> *mut c_v
         let _ = DrawIconEx(dc, 0, 0, base_icon, size, size, 0, ptr::null_mut(), DI_NORMAL);
         let _ = GdiFlush();
 
-        if let Some(g) = GpCanvas::from_hdc(dc) {
-            let s = size as f32;
-            let r = (s * 0.28).max(4.0);
-            let cx = s - r - 0.5;
-            let cy = s - r - 0.5;
-            // Solid red badge + thin white cross/slash
-            g.fill_circle(cx, cy, r, 0xFFDC_2626);
-            let hr = r * 0.45;
-            let stroke = (s * 0.08).max(1.3);
-            g.stroke_line(cx - hr, cy - hr, cx + hr, cy + hr, stroke, 0xFFFF_FFFF);
-            g.stroke_line(cx + hr, cy - hr, cx - hr, cy + hr, stroke, 0xFFFF_FFFF);
-        }
-        let _ = GdiFlush();
+        blend_muted_badge(px, size);
 
         SelectObject(dc, old_bm);
         DeleteDC(dc);
@@ -539,5 +613,35 @@ mod tests {
         let cnt = unsafe { ExtractIconExW(wp.as_ptr(), -1, ptr::null_mut(), ptr::null_mut(), 0) };
         // Debug test binary doesn't guarantee .rsrc unless cargo passes link-arg-bins; verify API callable
         let _ = cnt;
+    }
+
+    #[test]
+    fn blend_muted_badge_draws_opaque_red_and_white_cross_and_fuzzes_sizes() {
+        let mut px = vec![0u32; 16 * 16];
+        blend_muted_badge(&mut px, 16);
+        let red_opaque = px
+            .iter()
+            .filter(|&&c| (c >> 24) == 0xFF && ((c >> 16) & 0xFF) > 180 && ((c >> 8) & 0xFF) < 80)
+            .count();
+        let white_opaque = px
+            .iter()
+            .filter(|&&c| (c >> 24) == 0xFF && ((c >> 16) & 0xFF) > 220 && ((c >> 8) & 0xFF) > 220 && (c & 0xFF) > 220)
+            .count();
+        assert!(red_opaque > 5, "expected red badge pixels, got {red_opaque}");
+        assert!(white_opaque >= 2, "expected white X pixels, got {white_opaque}");
+
+        // Short buffer must safely no-op.
+        let mut tiny = vec![0u32; 10];
+        blend_muted_badge(&mut tiny, 16);
+
+        let mut seed: u64 = 0x51A7_C0DE_1234_9876;
+        for sz in [16, 17, 20, 24, 31, 32, 48, 64] {
+            let mut buf = vec![0u32; (sz * sz) as usize];
+            for p in &mut buf {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *p = (seed >> 32) as u32;
+            }
+            blend_muted_badge(&mut buf, sz);
+        }
     }
 }

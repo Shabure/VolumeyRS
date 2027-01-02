@@ -414,6 +414,24 @@ pub fn choose_storage_dir(exe_dir: &Path, appdata_opt: Option<&Path>) -> PathBuf
     exe_dir.to_path_buf()
 }
 
+pub fn ini_path_readonly() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let local_ini = exe_dir.join("volumey_rs.ini");
+    if local_ini.is_file() {
+        return local_ini;
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let fallback_ini = appdata.join("VolumeyRS").join("volumey_rs.ini");
+        if fallback_ini.is_file() {
+            return fallback_ini;
+        }
+    }
+    local_ini
+}
+
 fn resolve_storage_dir() -> &'static PathBuf {
     static STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
     STORAGE_DIR.get_or_init(|| {
@@ -932,105 +950,105 @@ fn sanitize_ini_value(s: &str) -> String {
 }
 
 pub fn serialize_ini(cfg: &AppConfig) -> String {
-    let mut out = String::new();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
     out.push_str("# volumey-rs configuration (UTF-8, edit via Settings UI or Notepad)\n");
-    out.push_str(&format!("theme_mode={}\n", cfg.theme_mode.as_str()));
-    out.push_str(&format!("language={}\n", cfg.language.as_str()));
-    out.push_str(&format!("volume_step={}\n", cfg.volume_step.clamp(MIN_VOLUME_STEP, MAX_VOLUME_STEP)));
-    out.push_str(&format!("system_sounds_name={}\n", sanitize_ini_value(&cfg.system_sounds_name)));
-    out.push_str(&format!("volume_limit_enabled={}\n", cfg.volume_limit_enabled));
-    out.push_str(&format!("volume_limit={}\n", cfg.volume_limit.clamp(MIN_VOLUME_LIMIT, MAX_VOLUME_LIMIT)));
-    out.push_str(&format!("sync_app_volume={}\n", cfg.sync_app_volume));
-    out.push_str(&format!("prevent_balance_reset={}\n", cfg.prevent_balance_reset));
-    out.push_str(&format!("music_app_name={}\n", sanitize_ini_value(&cfg.music_app_name)));
-    out.push_str(&format!("agc_schema={}\n", CURRENT_AGC_SCHEMA));
-    out.push_str(&format!("agc_target_db={}\n", cfg.agc_target_db.clamp(MIN_AGC_DB, MAX_AGC_DB)));
-    out.push_str(&format!("agc_max_boost_db={}\n", cfg.agc_max_boost_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB)));
-    out.push_str(&format!("agc_max_cut_db={}\n", cfg.agc_max_cut_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_CUT_DB)));
-    out.push_str(&format!("agc_attack_ms={}\n", cfg.agc_attack_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
-    out.push_str(&format!("agc_release_ms={}\n", cfg.agc_release_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
-    out.push_str(&format!("agc_gate_db={}\n", cfg.agc_gate_db.clamp(MIN_AGC_DB, MAX_AGC_DB)));
-    out.push_str(&format!("agc_hold_ms={}\n", cfg.agc_hold_ms.clamp(MIN_AGC_HOLD_MS, MAX_AGC_HOLD_MS)));
-    out.push_str(&format!("agc_return_ms={}\n", cfg.agc_return_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS)));
-    out.push_str(&format!("agc_toggle_hotkey={}\n", sanitize_ini_value(&cfg.agc_toggle_hotkey)));
-    out.push_str(&format!("popup_enabled={}\n", cfg.popup_enabled));
-    out.push_str(&format!("always_on_top={}\n", cfg.always_on_top));
-    out.push_str(&format!("device_view_at_bottom={}\n", cfg.device_view_at_bottom));
-    out.push_str(&format!("display_device_icon_at_tray={}\n", cfg.display_device_icon_at_tray));
-    out.push_str(&format!(
-        "auto_switch_on_device_select={}\n",
-        cfg.auto_switch_on_device_select
-    ));
-    out.push_str(&format!(
-        "sync_mic_on_external_switch={}\n",
-        cfg.sync_mic_on_external_switch
-    ));
-    out.push_str(&format!("remember_last_position={}\n", cfg.remember_last_position));
+    let _ = writeln!(out, "theme_mode={}", cfg.theme_mode.as_str());
+    let _ = writeln!(out, "language={}", cfg.language.as_str());
+    let _ = writeln!(out, "volume_step={}", cfg.volume_step.clamp(MIN_VOLUME_STEP, MAX_VOLUME_STEP));
+    let _ = writeln!(out, "system_sounds_name={}", sanitize_ini_value(&cfg.system_sounds_name));
+    let _ = writeln!(out, "volume_limit_enabled={}", cfg.volume_limit_enabled);
+    let _ = writeln!(out, "volume_limit={}", cfg.volume_limit.clamp(MIN_VOLUME_LIMIT, MAX_VOLUME_LIMIT));
+    let _ = writeln!(out, "sync_app_volume={}", cfg.sync_app_volume);
+    let _ = writeln!(out, "prevent_balance_reset={}", cfg.prevent_balance_reset);
+    let _ = writeln!(out, "music_app_name={}", sanitize_ini_value(&cfg.music_app_name));
+    let _ = writeln!(out, "agc_schema={CURRENT_AGC_SCHEMA}");
+    let _ = writeln!(out, "agc_target_db={}", cfg.agc_target_db.clamp(MIN_AGC_DB, MAX_AGC_DB));
+    let _ = writeln!(out, "agc_max_boost_db={}", cfg.agc_max_boost_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB));
+    let _ = writeln!(out, "agc_max_cut_db={}", cfg.agc_max_cut_db.clamp(MIN_AGC_GAIN_DB, MAX_AGC_CUT_DB));
+    let _ = writeln!(out, "agc_attack_ms={}", cfg.agc_attack_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS));
+    let _ = writeln!(out, "agc_release_ms={}", cfg.agc_release_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS));
+    let _ = writeln!(out, "agc_gate_db={}", cfg.agc_gate_db.clamp(MIN_AGC_DB, MAX_AGC_DB));
+    let _ = writeln!(out, "agc_hold_ms={}", cfg.agc_hold_ms.clamp(MIN_AGC_HOLD_MS, MAX_AGC_HOLD_MS));
+    let _ = writeln!(out, "agc_return_ms={}", cfg.agc_return_ms.clamp(MIN_AGC_TIME_MS, MAX_AGC_TIME_MS));
+    let _ = writeln!(out, "agc_toggle_hotkey={}", sanitize_ini_value(&cfg.agc_toggle_hotkey));
+    let _ = writeln!(out, "popup_enabled={}", cfg.popup_enabled);
+    let _ = writeln!(out, "always_on_top={}", cfg.always_on_top);
+    let _ = writeln!(out, "device_view_at_bottom={}", cfg.device_view_at_bottom);
+    let _ = writeln!(out, "display_device_icon_at_tray={}", cfg.display_device_icon_at_tray);
+    let _ = writeln!(out, "auto_switch_on_device_select={}", cfg.auto_switch_on_device_select);
+    let _ = writeln!(out, "sync_mic_on_external_switch={}", cfg.sync_mic_on_external_switch);
+    let _ = writeln!(out, "remember_last_position={}", cfg.remember_last_position);
     if let Some(t) = cfg.window_top {
-        out.push_str(&format!("window_top={t}\n"));
+        let _ = writeln!(out, "window_top={t}");
     }
     if let Some(l) = cfg.window_left {
-        out.push_str(&format!("window_left={l}\n"));
+        let _ = writeln!(out, "window_left={l}");
     }
-    out.push_str(&format!("window_width={}\n", cfg.window_width.clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH)));
+    let _ = writeln!(out, "window_width={}", cfg.window_width.clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH));
     if let Some(h) = cfg.window_height {
-        out.push_str(&format!("window_height={}\n", h.clamp(MIN_WIN_HEIGHT, MAX_WIN_HEIGHT)));
+        let _ = writeln!(out, "window_height={}", h.clamp(MIN_WIN_HEIGHT, MAX_WIN_HEIGHT));
     }
-    out.push_str(&format!("selected_screen_index={}\n", cfg.selected_screen_index.min(MAX_SCREEN_INDEX)));
-    out.push_str(&format!("osd_enabled={}\n", cfg.osd_enabled));
-    out.push_str(&format!("osd_position={}\n", cfg.osd_position.as_str()));
-    out.push_str(&format!("osd_vertical_indent={}\n", cfg.osd_vertical_indent.clamp(0, MAX_OSD_INDENT)));
-    out.push_str(&format!("osd_horizontal_indent={}\n", cfg.osd_horizontal_indent.clamp(0, MAX_OSD_INDENT)));
-    out.push_str(&format!("osd_display_sec={}\n", cfg.osd_display_sec.clamp(MIN_OSD_SEC, MAX_OSD_SEC)));
-    out.push_str(&format!("osd_react_all={}\n", cfg.osd_react_all));
-    out.push_str(&format!("cycle_devices_hotkey={}\n", sanitize_ini_value(&cfg.cycle_devices_hotkey)));
-    out.push_str(&format!("open_mixer_hotkey={}\n", sanitize_ini_value(&cfg.open_mixer_hotkey)));
-    out.push_str(&format!("volume_up_hotkey={}\n", sanitize_ini_value(&cfg.volume_up_hotkey)));
-    out.push_str(&format!("volume_down_hotkey={}\n", sanitize_ini_value(&cfg.volume_down_hotkey)));
-    out.push_str(&format!("device_mute_hotkey={}\n", sanitize_ini_value(&cfg.device_mute_hotkey)));
-    out.push_str(&format!("fg_volume_up_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_up_hotkey)));
-    out.push_str(&format!("fg_volume_down_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_down_hotkey)));
-    out.push_str(&format!("fg_volume_mute_hotkey={}\n", sanitize_ini_value(&cfg.fg_volume_mute_hotkey)));
+    let _ = writeln!(out, "selected_screen_index={}", cfg.selected_screen_index.min(MAX_SCREEN_INDEX));
+    let _ = writeln!(out, "osd_enabled={}", cfg.osd_enabled);
+    let _ = writeln!(out, "osd_position={}", cfg.osd_position.as_str());
+    let _ = writeln!(out, "osd_vertical_indent={}", cfg.osd_vertical_indent.clamp(0, MAX_OSD_INDENT));
+    let _ = writeln!(out, "osd_horizontal_indent={}", cfg.osd_horizontal_indent.clamp(0, MAX_OSD_INDENT));
+    let _ = writeln!(out, "osd_display_sec={}", cfg.osd_display_sec.clamp(MIN_OSD_SEC, MAX_OSD_SEC));
+    let _ = writeln!(out, "osd_react_all={}", cfg.osd_react_all);
+    let _ = writeln!(out, "cycle_devices_hotkey={}", sanitize_ini_value(&cfg.cycle_devices_hotkey));
+    let _ = writeln!(out, "open_mixer_hotkey={}", sanitize_ini_value(&cfg.open_mixer_hotkey));
+    let _ = writeln!(out, "volume_up_hotkey={}", sanitize_ini_value(&cfg.volume_up_hotkey));
+    let _ = writeln!(out, "volume_down_hotkey={}", sanitize_ini_value(&cfg.volume_down_hotkey));
+    let _ = writeln!(out, "device_mute_hotkey={}", sanitize_ini_value(&cfg.device_mute_hotkey));
+    let _ = writeln!(out, "fg_volume_up_hotkey={}", sanitize_ini_value(&cfg.fg_volume_up_hotkey));
+    let _ = writeln!(out, "fg_volume_down_hotkey={}", sanitize_ini_value(&cfg.fg_volume_down_hotkey));
+    let _ = writeln!(out, "fg_volume_mute_hotkey={}", sanitize_ini_value(&cfg.fg_volume_mute_hotkey));
     for (i, d) in cfg.cycle_devices.iter().enumerate() {
-        out.push_str(&format!(
-            "cycle_device_{}={} | {}\n",
+        let _ = writeln!(
+            out,
+            "cycle_device_{}={} | {}",
             i + 1,
             escape_ini_pipe(&d.id),
             escape_ini_pipe(&d.name)
-        ));
+        );
     }
     for (i, m) in cfg.device_mics.iter().enumerate() {
-        out.push_str(&format!(
-            "device_mic_{}={} | {} | {} | {}\n",
+        let _ = writeln!(
+            out,
+            "device_mic_{}={} | {} | {} | {}",
             i + 1,
             escape_ini_pipe(&m.output_id),
             escape_ini_pipe(&m.output_name),
             escape_ini_pipe(&m.mic_id),
             escape_ini_pipe(&m.mic_name)
-        ));
+        );
     }
     for (i, (id, spec)) in cfg.device_icons.iter().enumerate() {
-        out.push_str(&format!(
-            "device_icon_{}={} | {}\n",
+        let _ = writeln!(
+            out,
+            "device_icon_{}={} | {}",
             i + 1,
             escape_ini_pipe(id),
             escape_ini_pipe(spec)
-        ));
+        );
     }
     for (i, h) in cfg.app_hotkeys.iter().enumerate() {
-        out.push_str(&format!(
-            "app_hotkey_{}={} | {} | {} | {} | {}\n",
+        let _ = writeln!(
+            out,
+            "app_hotkey_{}={} | {} | {} | {} | {}",
             i + 1,
             escape_ini_pipe(&h.target_key),
             escape_ini_pipe(&h.label),
             escape_ini_pipe(&h.primary_hotkey),
             escape_ini_pipe(&h.secondary_hotkey),
             escape_ini_pipe(&h.mute_hotkey)
-        ));
+        );
     }
     for (i, h) in cfg.device_hotkeys.iter().enumerate() {
-        out.push_str(&format!(
-            "device_hotkey_{}={} | {} | {} | {} | {} | {}\n",
+        let _ = writeln!(
+            out,
+            "device_hotkey_{}={} | {} | {} | {} | {} | {}",
             i + 1,
             escape_ini_pipe(&h.target_key),
             escape_ini_pipe(&h.label),
@@ -1038,7 +1056,7 @@ pub fn serialize_ini(cfg: &AppConfig) -> String {
             escape_ini_pipe(&h.secondary_hotkey),
             escape_ini_pipe(&h.vol_up_hotkey),
             escape_ini_pipe(&h.vol_down_hotkey)
-        ));
+        );
     }
     out
 }
@@ -1063,9 +1081,12 @@ fn decode_cp1251_bytes(bytes: &[u8]) -> Option<String> {
     }
 }
 
+const MAX_INI_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn load_config(path: &Path) -> AppConfig {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+    use std::io::Read as _;
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 append_log(&format!("[WARN] load_config read {}: {e}", path.display()));
@@ -1073,11 +1094,28 @@ pub fn load_config(path: &Path) -> AppConfig {
             return AppConfig::default();
         }
     };
+    let mut bytes = Vec::new();
+    if let Err(e) = f.take(MAX_INI_BYTES + 1).read_to_end(&mut bytes) {
+        append_log(&format!("[WARN] load_config read {}: {e}", path.display()));
+        return AppConfig::default();
+    }
+    if (bytes.len() as u64) > MAX_INI_BYTES {
+        append_log(&format!(
+            "[WARN] load_config {} exceeds {} bytes limit; ignoring oversize file",
+            path.display(),
+            MAX_INI_BYTES
+        ));
+        return AppConfig::default();
+    }
     let sliced = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     match std::str::from_utf8(sliced) {
         Ok(s) => parse_ini(s),
         Err(_) => {
-            let bak = path.with_file_name("volumey_rs.ini.nonutf8.bak");
+            let base_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "volumey_rs.ini".to_string());
+            let bak = path.with_file_name(format!("{base_name}.nonutf8.bak"));
             if !bak.exists() {
                 let _ = fs::write(&bak, &bytes);
             }
@@ -1100,7 +1138,11 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = path.with_file_name(format!("volumey_rs.ini.tmp.{pid}.{ts}"));
+    let base_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "volumey_rs.ini".to_string());
+    let tmp = path.with_file_name(format!("{base_name}.tmp.{pid}.{ts}"));
     let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
     f.write_all(text.as_bytes())
         .and_then(|_| f.flush())
@@ -1421,7 +1463,7 @@ mod tests {
             device_mute_hotkey: "Ctrl+Pause".to_string(),
             fg_volume_up_hotkey: "Alt+NumAdd".to_string(),
             fg_volume_down_hotkey: "Alt+NumSub".to_string(),
-            fg_volume_mute_hotkey: "Alt+Num0".to_string(),
+            fg_volume_mute_hotkey: "Alt+Numpad0".to_string(),
             cycle_devices: vec![
                 CycleDeviceEntry {
                     id: "{id1}".to_string(),
@@ -1506,7 +1548,8 @@ mod tests {
         assert_eq!(p.device_hotkeys[0].secondary_hotkey, "Ctrl+Alt+2");
         assert_eq!(p.device_hotkeys[0].vol_up_hotkey, "Ctrl+Alt+3");
         assert_eq!(p.device_hotkeys[0].vol_down_hotkey, "Ctrl+Alt+4");
-        assert_eq!(p.fg_volume_mute_hotkey, "Alt+Num0");
+        assert_eq!(p.fg_volume_mute_hotkey, "Alt+Numpad0");
+        assert!(parse_hotkey(&p.fg_volume_mute_hotkey).unwrap().is_some());
     }
 
     #[test]
@@ -1733,5 +1776,33 @@ device_mic_1={id-1} | Headset | {mic-override} | Studio Mic\n";
             let _ = parse_ini(&s);
             let _ = parse_hotkey(&s);
         }
+    }
+
+    #[test]
+    fn load_config_rejects_oversize_ini_and_readonly_path_has_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("volumey_rs_ini_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.ini");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_INI_BYTES + 16).unwrap();
+        drop(f);
+        let cfg = load_config(&big);
+        assert_eq!(cfg.volume_step, AppConfig::default().volume_step);
+        let _ = fs::remove_dir_all(&dir);
+
+        let ro = ini_path_readonly();
+        assert_eq!(ro.file_name().and_then(|s| s.to_str()), Some("volumey_rs.ini"));
+
+        let dir2 = std::env::temp_dir().join(format!("volumey_rs_name_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let custom = dir2.join("custom_audio.ini");
+        fs::write(&custom, [0xFFu8, 0xFEu8, 0x61]).unwrap();
+        let _ = load_config(&custom);
+        assert!(dir2.join("custom_audio.ini.nonutf8.bak").is_file());
+        save_config(&custom, &AppConfig::default()).unwrap();
+        assert!(custom.is_file());
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

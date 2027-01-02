@@ -14,11 +14,13 @@ use std::io::Write;
 use std::ptr;
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const WM_SHOW_MIXER: u32 = 0x8002;
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn SetDefaultDllDirectories(flags: u32) -> i32;
     fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
     fn GetLastError() -> u32;
     fn CloseHandle(h: *mut c_void) -> i32;
@@ -55,6 +57,9 @@ fn safe_err(s: &str) {
 }
 
 fn main() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut start_minimized = false;
     let mut args = Vec::with_capacity(raw_args.len());
@@ -68,6 +73,10 @@ fn main() {
     if !args.is_empty() {
         ensure_stdout_attached();
         match args[0].as_str() {
+            "-h" | "--help" => {
+                safe_out("Usage: volumey-rs [--minimized|--version|--help|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-mics|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
+                return;
+            }
             "--version" => {
                 safe_out(&format!("volumey-rs {} (Fluent Light/Dark + Settings UI)", env!("CARGO_PKG_VERSION")));
                 return;
@@ -79,12 +88,15 @@ fn main() {
                 }
                 if let Err(e) = ui::render_preview_bmp(&args[1], false) {
                     safe_err(&format!("[ERROR] light preview: {e}"));
+                    gdiplus::shutdown_gdiplus();
                     std::process::exit(1);
                 }
                 if let Err(e) = ui::render_preview_bmp(&args[2], true) {
                     safe_err(&format!("[ERROR] dark preview: {e}"));
+                    gdiplus::shutdown_gdiplus();
                     std::process::exit(1);
                 }
+                gdiplus::shutdown_gdiplus();
                 safe_out(&format!("[OK] Rendered previews: {} | {}", args[1], args[2]));
                 return;
             }
@@ -103,9 +115,11 @@ fn main() {
                     }
                     Err(e) => {
                         safe_err(&format!("[ERROR] list_playback_devices 0x{e:08X}"));
+                        audio::cleanup_com_thread();
                         std::process::exit(1);
                     }
                 }
+                audio::cleanup_com_thread();
                 return;
             }
             "--list-mics" => {
@@ -123,9 +137,11 @@ fn main() {
                     }
                     Err(e) => {
                         safe_err(&format!("[ERROR] list_capture_devices 0x{e:08X}"));
+                        audio::cleanup_com_thread();
                         std::process::exit(1);
                     }
                 }
+                audio::cleanup_com_thread();
                 return;
             }
             "--list-sessions" => {
@@ -133,7 +149,7 @@ fn main() {
                     safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
                     std::process::exit(1);
                 }
-                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                let cfg = config::load_config(&config::ini_path_readonly());
                 match audio::list_sessions(None, &cfg) {
                     Ok(items) => {
                         for s in items {
@@ -144,9 +160,11 @@ fn main() {
                     }
                     Err(e) => {
                         safe_err(&format!("[ERROR] list_sessions 0x{e:08X}"));
+                        audio::cleanup_com_thread();
                         std::process::exit(1);
                     }
                 }
+                audio::cleanup_com_thread();
                 return;
             }
             "--cycle-device" => {
@@ -154,7 +172,7 @@ fn main() {
                     safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
                     std::process::exit(1);
                 }
-                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                let cfg = config::load_config(&config::ini_path_readonly());
                 match audio::cycle_device_with_mic(&cfg.cycle_devices, &cfg.device_mics) {
                     Ok((d, mic_res)) => {
                         let extra = match mic_res {
@@ -168,9 +186,11 @@ fn main() {
                     }
                     Err(e) => {
                         safe_err(&format!("[ERROR] {e}"));
+                        audio::cleanup_com_thread();
                         std::process::exit(1);
                     }
                 }
+                audio::cleanup_com_thread();
                 return;
             }
             "--set-device" => {
@@ -182,7 +202,7 @@ fn main() {
                     safe_err(&format!("[ERROR] COM init 0x{e:08X}"));
                     std::process::exit(1);
                 }
-                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                let cfg = config::load_config(&config::ini_path_readonly());
                 match audio::switch_output_and_linked_mic(&args[1], &cfg.device_mics) {
                     Ok(mic_res) => {
                         let extra = match mic_res {
@@ -196,20 +216,22 @@ fn main() {
                     }
                     Err(e) => {
                         safe_err(&format!("[ERROR] SetDefaultEndpoint 0x{e:08X}"));
+                        audio::cleanup_com_thread();
                         std::process::exit(1);
                     }
                 }
+                audio::cleanup_com_thread();
                 return;
             }
             "--smoke-ms" => {
                 let ms: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(250);
-                let cfg = config::load_config(&config::ini_path_next_to_exe());
+                let cfg = config::load_config(&config::ini_path_readonly());
                 let code = ui::run_tray(cfg, Some(ms), false);
                 std::process::exit(code);
             }
             other => {
                 safe_err(&format!("Unknown arg: {other}"));
-                safe_err("Usage: volumey-rs [--version|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-mics|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
+                safe_err("Usage: volumey-rs [--minimized|--version|--help|--render-preview <light.bmp> <dark.bmp>|--list-devices|--list-mics|--list-sessions|--cycle-device|--set-device <id>|--smoke-ms <ms>]");
                 std::process::exit(1);
             }
         }
@@ -219,7 +241,11 @@ fn main() {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let h_mutex = unsafe { CreateMutexW(ptr::null_mut(), 1, mutex_name.as_ptr()) };
+    let h_mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    if h_mutex.is_null() {
+        safe_err("[ERROR] CreateMutexW failed");
+        std::process::exit(1);
+    }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if !start_minimized {
             let cls: Vec<u16> = "VolumeyRSTrayClass"
@@ -231,9 +257,7 @@ fn main() {
                 unsafe { PostMessageW(existing, WM_SHOW_MIXER, 0, 0) };
             }
         }
-        if !h_mutex.is_null() {
-            unsafe { CloseHandle(h_mutex) };
-        }
+        unsafe { CloseHandle(h_mutex) };
         return;
     }
 
@@ -244,8 +268,6 @@ fn main() {
         let _ = config::save_config(&ini_path, &cfg);
     }
     let code = ui::run_tray(cfg, None, is_first_run && !start_minimized);
-    if !h_mutex.is_null() {
-        unsafe { CloseHandle(h_mutex) };
-    }
+    unsafe { CloseHandle(h_mutex) };
     std::process::exit(code);
 }

@@ -14,6 +14,7 @@ use crate::ui::{
     adaptive_ms_scrub_rate, advance_scrub_accum, clipboard_read_text, clipboard_write_text,
     measure_text_width, scrub_threshold_px,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
@@ -40,6 +41,10 @@ const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_APP: u32 = 0x8000;
+const WM_SETTINGS_DEFERRED_REPAINT: u32 = WM_APP + 61;
+const WM_SETTINGS_DEFERRED_THEME: u32 = WM_APP + 62;
+const WM_SETTINGS_DEFERRED_DEACTIVATE: u32 = WM_APP + 63;
 const HTCLIENT: u32 = 1;
 const TME_LEAVE: u32 = 0x0000_0002;
 const SWP_NOZORDER: u32 = 0x0004;
@@ -54,6 +59,7 @@ const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 const TRANSPARENT_BK: i32 = 1;
 const DT_LEFT: u32 = 0x0000;
 const DT_CENTER: u32 = 0x0001;
@@ -184,6 +190,7 @@ extern "system" {
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn GetForegroundWindow() -> *mut c_void;
     fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
     fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseCapture() -> i32;
@@ -617,6 +624,7 @@ enum PostAction {
     SetTitle(&'static str),
     ApplyThemeAndTitle(bool, &'static str),
     PreviewOsd(fn(AppConfig), AppConfig),
+    LoadTabDevices(SettingsTab),
     PickAppToAdd,
     PickDeviceToAdd,
     PickDeviceIcon(usize),
@@ -770,6 +778,17 @@ impl SettingsGdiCache {
     }
 }
 
+struct CachedDevPreview {
+    dev_id: String,
+    spec: String,
+    icon_path: String,
+    size_px: i32,
+    hicon: *mut c_void,
+    last_used: u64,
+}
+
+const MAX_DEV_PREVIEW_CACHE: usize = 64;
+
 struct SettingsState {
     hwnd: *mut c_void,
     draft: AppConfig,
@@ -777,7 +796,11 @@ struct SettingsState {
     initial_launch_at_startup: bool,
     devices: Vec<AudioDevice>,
     capture_devices: Vec<AudioDevice>,
-    dev_icon_previews: HashMap<(usize, String, i32), *mut c_void>,
+    dev_icon_previews: Vec<CachedDevPreview>,
+    cached_palette: Palette,
+    last_dwm_dark: Option<bool>,
+    cached_hotkey_counts: HashMap<(u32, u32), usize>,
+    hotkey_counts_dirty: bool,
     gdi: SettingsGdiCache,
     tab: SettingsTab,
     hotkey_failures: Vec<String>,
@@ -804,8 +827,69 @@ struct SettingsState {
     on_preview_osd: fn(AppConfig),
 }
 
-static mut SETTINGS: *mut SettingsState = ptr::null_mut();
-static mut SETTINGS_CLASS_REG: bool = false;
+thread_local! {
+    static SETTINGS: RefCell<Option<Box<SettingsState>>> = const { RefCell::new(None) };
+    static SETTINGS_CLASS_REG: Cell<bool> = const { Cell::new(false) };
+    static SETTINGS_HWND: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    static SETTINGS_DEFERRED_DESTROY: Cell<bool> = const { Cell::new(false) };
+    static SETTINGS_PENDING_DPI_CLEAR: Cell<bool> = const { Cell::new(false) };
+}
+
+fn settings_is_borrowed() -> bool {
+    SETTINGS.with(|c| c.try_borrow_mut().is_err())
+}
+
+fn settings_is_none() -> bool {
+    SETTINGS.with(|c| c.try_borrow().map(|g| g.is_none()).unwrap_or(false))
+}
+
+unsafe fn drain_deferred_settings_destroy() {
+    if !SETTINGS_DEFERRED_DESTROY.get() || settings_is_borrowed() {
+        return;
+    }
+    let taken = SETTINGS.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    SETTINGS_DEFERRED_DESTROY.set(false);
+    SETTINGS_HWND.set(ptr::null_mut());
+    if let Some(mut owned) = taken {
+        owned.gdi.destroy();
+        owned.clear_dev_icon_previews();
+        (owned.on_close)();
+    }
+}
+
+unsafe fn with_settings_mut<R>(f: impl FnOnce(&mut SettingsState) -> R) -> Option<R> {
+    let res = SETTINGS.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_deref_mut().map(f)));
+    drain_deferred_settings_destroy();
+    res
+}
+
+unsafe fn with_settings_ref<R>(f: impl FnOnce(&SettingsState) -> R) -> Option<R> {
+    let res = SETTINGS.with(|c| c.try_borrow().ok().and_then(|g| g.as_deref().map(f)));
+    drain_deferred_settings_destroy();
+    res
+}
+
+unsafe fn apply_theme_change_from_settings(hwnd: *mut c_void) {
+    let Some((dark, last_dark, pal_changed)) = with_settings_mut(|st| {
+        let dark = effective_is_dark(st.draft.theme_mode);
+        let new_pal = Palette::for_mode(dark);
+        let pal_changed = new_pal != st.cached_palette;
+        st.cached_palette = new_pal;
+        let prev = st.last_dwm_dark;
+        if prev != Some(dark) {
+            st.last_dwm_dark = Some(dark);
+        }
+        (dark, prev, pal_changed)
+    }) else {
+        return;
+    };
+    if last_dark != Some(dark) {
+        apply_dwm_frame(hwnd, dark);
+    }
+    if last_dark != Some(dark) || pal_changed {
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
 
 pub(crate) fn open_settings_on_tab(
     cfg: AppConfig,
@@ -816,41 +900,70 @@ pub(crate) fn open_settings_on_tab(
     on_preview_osd: fn(AppConfig),
 ) {
     unsafe {
-        if !SETTINGS.is_null() {
-            let existing = {
-                let st = &mut *SETTINGS;
-                if IsWindow(st.hwnd) != 0 {
-                    st.draft = cfg.clone();
-                    let startup_on = crate::config::is_launch_at_startup();
-                    st.launch_at_startup = startup_on;
-                    st.initial_launch_at_startup = startup_on;
-                    st.tab = initial_tab;
-                    st.hotkey_failures = hotkey_failures.clone();
-                    st.scroll_y = 0;
-                    st.recording = None;
-                    st.editing_step = None;
-                    st.focused_text = None;
-                    st.text_sel_all = false;
-                    st.reset_confirm = false;
-                    st.apply_feedback_until = 0;
-                    st.startup_err = None;
-                    if initial_tab == SettingsTab::DevicesAndLimits || initial_tab == SettingsTab::Hotkeys {
-                        st.devices = audio::list_playback_devices().unwrap_or_default();
-                        st.clear_dev_icon_previews();
-                    }
-                    let title = if st.draft.language == AppLang::En {
-                        "volumey-rs Settings"
-                    } else {
-                        "volumey-rs - Настройки"
-                    };
-                    Some((st.hwnd, effective_is_dark(st.draft.theme_mode), title))
-                } else {
-                    None
-                }
+        let cur_hwnd = SETTINGS_HWND.get();
+        if !cur_hwnd.is_null() && IsWindow(cur_hwnd) != 0 {
+            if settings_is_borrowed() {
+                ShowWindow(cur_hwnd, SW_RESTORE);
+                SetForegroundWindow(cur_hwnd);
+                return;
+            }
+            // Load COM devices outside any SETTINGS borrow to avoid STA reentrant aliasing/UAF.
+            let need_playback = initial_tab == SettingsTab::DevicesAndLimits || initial_tab == SettingsTab::Hotkeys;
+            let need_capture = initial_tab == SettingsTab::DevicesAndLimits;
+            let fresh_devs = if need_playback {
+                Some(audio::list_playback_devices().unwrap_or_default())
+            } else {
+                None
             };
-            if let Some((hwnd, dark, title)) = existing {
-                // Invoke synchronous Win32 window activation/frame APIs outside &mut *SETTINGS to avoid reentrant aliasing UB.
-                apply_dwm_frame(hwnd, dark);
+            let fresh_caps = if need_capture {
+                Some(audio::list_capture_devices().unwrap_or_default())
+            } else {
+                None
+            };
+            let startup_on = crate::config::is_launch_at_startup();
+            let existing = with_settings_mut(|st| {
+                if IsWindow(st.hwnd) == 0 {
+                    return None;
+                }
+                st.draft = cfg.clone();
+                st.launch_at_startup = startup_on;
+                st.initial_launch_at_startup = startup_on;
+                st.tab = initial_tab;
+                st.hotkey_failures = hotkey_failures.clone();
+                st.scroll_y = 0;
+                st.recording = None;
+                st.editing_step = None;
+                st.focused_text = None;
+                st.text_sel_all = false;
+                st.reset_confirm = false;
+                st.apply_feedback_until = 0;
+                st.startup_err = None;
+                let dark_now = effective_is_dark(st.draft.theme_mode);
+                st.cached_palette = Palette::for_mode(dark_now);
+                st.hotkey_counts_dirty = true;
+                if let Some(devs) = fresh_devs {
+                    st.devices = devs;
+                    if let Some(caps) = fresh_caps {
+                        st.capture_devices = caps;
+                    }
+                    st.clear_dev_icon_previews();
+                }
+                let need_dwm = st.last_dwm_dark != Some(dark_now);
+                if need_dwm {
+                    st.last_dwm_dark = Some(dark_now);
+                }
+                let title = if st.draft.language == AppLang::En {
+                    "volumey-rs Settings"
+                } else {
+                    "volumey-rs - Настройки"
+                };
+                Some((st.hwnd, dark_now, need_dwm, title))
+            })
+            .flatten();
+            if let Some((hwnd, dark, need_dwm, title)) = existing {
+                if need_dwm {
+                    apply_dwm_frame(hwnd, dark);
+                }
                 SetWindowTextW(hwnd, wide(title).as_ptr());
                 SetForegroundWindow(hwnd);
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -869,7 +982,7 @@ pub(crate) fn open_settings_on_tab(
         };
         let h_inst = GetModuleHandleW(ptr::null());
         let cls = wide("VolumeyRSSettingsClass");
-        if !SETTINGS_CLASS_REG {
+        if !SETTINGS_CLASS_REG.get() {
             let sm_sz = ((16 * dpi) / 96).max(16) as i32;
             let h_icon_big = LoadImageW(h_inst, 1usize as *const u16, 1, 0, 0, 0x0040 | 0x8000);
             let h_icon_sm = LoadImageW(h_inst, 1usize as *const u16, 1, sm_sz, sm_sz, 0x8000);
@@ -888,7 +1001,7 @@ pub(crate) fn open_settings_on_tab(
                 h_icon_sm,
             };
             RegisterClassExW(&wc);
-            SETTINGS_CLASS_REG = true;
+            SETTINGS_CLASS_REG.set(true);
         }
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_VISIBLE;
         let (cw, ch) = scaled_settings_client_size(dpi);
@@ -921,18 +1034,33 @@ pub(crate) fn open_settings_on_tab(
             return;
         }
         let dark = effective_is_dark(cfg.theme_mode);
+        let cached_palette = Palette::for_mode(dark);
         apply_dwm_frame(hwnd, dark);
-        let devices = audio::list_playback_devices().unwrap_or_default();
-        let capture_devices = audio::list_capture_devices().unwrap_or_default();
+        let need_playback = initial_tab == SettingsTab::DevicesAndLimits || initial_tab == SettingsTab::Hotkeys;
+        let need_capture = initial_tab == SettingsTab::DevicesAndLimits;
+        let devices = if need_playback {
+            audio::list_playback_devices().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let capture_devices = if need_capture {
+            audio::list_capture_devices().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let startup_on = crate::config::is_launch_at_startup();
-        SETTINGS = Box::into_raw(Box::new(SettingsState {
+        let state = Box::new(SettingsState {
             hwnd,
             draft: cfg,
             launch_at_startup: startup_on,
             initial_launch_at_startup: startup_on,
             devices,
             capture_devices,
-            dev_icon_previews: HashMap::new(),
+            dev_icon_previews: Vec::new(),
+            cached_palette,
+            last_dwm_dark: Some(dark),
+            cached_hotkey_counts: HashMap::new(),
+            hotkey_counts_dirty: true,
             gdi: SettingsGdiCache::empty(),
             tab: initial_tab,
             hotkey_failures,
@@ -957,7 +1085,15 @@ pub(crate) fn open_settings_on_tab(
             on_save,
             on_close,
             on_preview_osd,
-        }));
+        });
+        SETTINGS_DEFERRED_DESTROY.set(false);
+        SETTINGS_PENDING_DPI_CLEAR.set(false);
+        SETTINGS_HWND.set(hwnd);
+        SETTINGS.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                *g = Some(state);
+            }
+        });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, ptr::null(), 0);
@@ -966,9 +1102,11 @@ pub(crate) fn open_settings_on_tab(
 
 pub fn close_settings_if_open() {
     unsafe {
-        if !SETTINGS.is_null() {
-            let hwnd = (*SETTINGS).hwnd;
-            if IsWindow(hwnd) != 0 {
+        let hwnd = SETTINGS_HWND.get();
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            if settings_is_borrowed() {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
                 DestroyWindow(hwnd);
             }
         }
@@ -977,14 +1115,18 @@ pub fn close_settings_if_open() {
 
 pub(crate) fn update_hotkey_failures_if_open(failures: Vec<String>) {
     unsafe {
-        if !SETTINGS.is_null() {
-            let st = &mut *SETTINGS;
+        let hwnd_to_inval = with_settings_mut(|st| {
             if st.hotkey_failures != failures {
                 st.hotkey_failures = failures;
                 if IsWindow(st.hwnd) != 0 {
-                    InvalidateRect(st.hwnd, ptr::null(), 0);
+                    return Some(st.hwnd);
                 }
             }
+            None
+        })
+        .flatten();
+        if let Some(hwnd) = hwnd_to_inval {
+            InvalidateRect(hwnd, ptr::null(), 0);
         }
     }
 }
@@ -1003,11 +1145,55 @@ fn bottom_bar_rects(w: i32, h: i32, s: f32, reset_confirm: bool) -> (Rect, Rect,
 
 impl SettingsState {
     fn clear_dev_icon_previews(&mut self) {
-        for (_, h) in self.dev_icon_previews.drain() {
-            if !h.is_null() {
-                unsafe { DestroyIcon(h) };
+        for c in self.dev_icon_previews.drain(..) {
+            if !c.hicon.is_null() {
+                unsafe { DestroyIcon(c.hicon) };
             }
         }
+    }
+
+    fn insert_dev_preview(
+        &mut self,
+        dev_id: String,
+        spec: String,
+        icon_path: String,
+        size_px: i32,
+        hicon: *mut c_void,
+        now: u64,
+    ) {
+        if let Some(pos) = self.dev_icon_previews.iter().position(|c| {
+            c.dev_id.eq_ignore_ascii_case(&dev_id)
+                && c.spec == spec
+                && c.icon_path == icon_path
+                && c.size_px == size_px
+        }) {
+            self.dev_icon_previews[pos].last_used = now;
+            if !hicon.is_null() && hicon != self.dev_icon_previews[pos].hicon {
+                unsafe { DestroyIcon(hicon) };
+            }
+            return;
+        }
+        if self.dev_icon_previews.len() >= MAX_DEV_PREVIEW_CACHE {
+            if let Some((min_idx, _)) = self
+                .dev_icon_previews
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.last_used)
+            {
+                let old = self.dev_icon_previews.swap_remove(min_idx);
+                if !old.hicon.is_null() {
+                    unsafe { DestroyIcon(old.hicon) };
+                }
+            }
+        }
+        self.dev_icon_previews.push(CachedDevPreview {
+            dev_id,
+            spec,
+            icon_path,
+            size_px,
+            hicon,
+            last_used: now,
+        });
     }
 
     fn scale(&self) -> f32 {
@@ -1037,6 +1223,7 @@ impl SettingsState {
     }
 
     fn set_slot_str(&mut self, slot: HotkeySlot, val: String) {
+        self.hotkey_counts_dirty = true;
         match slot {
             HotkeySlot::CycleDevices => self.draft.cycle_devices_hotkey = val,
             HotkeySlot::OpenMixer => self.draft.open_mixer_hotkey = val,
@@ -1091,34 +1278,37 @@ impl SettingsState {
         }
     }
 
-    fn collect_hotkey_counts(&self) -> HashMap<(u32, u32), usize> {
-        let mut counts = HashMap::new();
-        let mut add = |s: &str| {
+    fn ensure_hotkey_counts(&mut self) {
+        if !self.hotkey_counts_dirty {
+            return;
+        }
+        self.cached_hotkey_counts.clear();
+        let add = |counts: &mut HashMap<(u32, u32), usize>, s: &str| {
             if let Ok(Some(hk)) = crate::config::parse_hotkey(s) {
                 *counts.entry((hk.modifiers, hk.vk)).or_insert(0) += 1;
             }
         };
-        add(&self.draft.cycle_devices_hotkey);
-        add(&self.draft.open_mixer_hotkey);
-        add(&self.draft.volume_up_hotkey);
-        add(&self.draft.volume_down_hotkey);
-        add(&self.draft.device_mute_hotkey);
-        add(&self.draft.fg_volume_up_hotkey);
-        add(&self.draft.fg_volume_down_hotkey);
-        add(&self.draft.fg_volume_mute_hotkey);
-        add(&self.draft.agc_toggle_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.cycle_devices_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.open_mixer_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.volume_up_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.volume_down_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.device_mute_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.fg_volume_up_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.fg_volume_down_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.fg_volume_mute_hotkey);
+        add(&mut self.cached_hotkey_counts, &self.draft.agc_toggle_hotkey);
         for h in &self.draft.app_hotkeys {
-            add(&h.primary_hotkey);
-            add(&h.secondary_hotkey);
-            add(&h.mute_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.primary_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.secondary_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.mute_hotkey);
         }
         for h in &self.draft.device_hotkeys {
-            add(&h.primary_hotkey);
-            add(&h.secondary_hotkey);
-            add(&h.vol_up_hotkey);
-            add(&h.vol_down_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.primary_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.secondary_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.vol_up_hotkey);
+            add(&mut self.cached_hotkey_counts, &h.vol_down_hotkey);
         }
-        counts
+        self.hotkey_counts_dirty = false;
     }
 
     fn is_hotkey_dup(counts: &HashMap<(u32, u32), usize>, raw: &str) -> bool {
@@ -1148,11 +1338,7 @@ impl SettingsState {
                 self.focused_text = None;
                 self.text_sel_all = false;
                 if t == SettingsTab::DevicesAndLimits || t == SettingsTab::Hotkeys {
-                    self.devices = audio::list_playback_devices().unwrap_or_default();
-                    if t == SettingsTab::DevicesAndLimits {
-                        self.capture_devices = audio::list_capture_devices().unwrap_or_default();
-                    }
-                    self.clear_dev_icon_previews();
+                    return Some(PostAction::LoadTabDevices(t));
                 }
             }
             HitAction::Toggle(id) => match id {
@@ -1210,8 +1396,10 @@ impl SettingsState {
                         ThemeMode::Light => ThemeMode::Dark,
                         ThemeMode::Dark => ThemeMode::Auto,
                     };
+                    let dark_now = effective_is_dark(self.draft.theme_mode);
+                    self.cached_palette = Palette::for_mode(dark_now);
                     unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
-                    return Some(PostAction::ApplyThemeFrame(effective_is_dark(self.draft.theme_mode)));
+                    return Some(PostAction::ApplyThemeFrame(dark_now));
                 }
                 EnumId::Language => {
                     self.draft.language = match self.draft.language {
@@ -1291,6 +1479,9 @@ impl SettingsState {
                 } else {
                     self.reset_confirm = false;
                     self.draft = AppConfig::default();
+                    let dark_now = effective_is_dark(self.draft.theme_mode);
+                    self.cached_palette = Palette::for_mode(dark_now);
+                    self.hotkey_counts_dirty = true;
                     self.clear_dev_icon_previews();
                     self.recording = None;
                     self.focused_text = None;
@@ -1302,10 +1493,7 @@ impl SettingsState {
                         "volumey-rs - Настройки"
                     };
                     unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
-                    return Some(PostAction::ApplyThemeAndTitle(
-                        effective_is_dark(self.draft.theme_mode),
-                        title,
-                    ));
+                    return Some(PostAction::ApplyThemeAndTitle(dark_now, title));
                 }
             }
             HitAction::AddRunningAppHotkey => {
@@ -1314,6 +1502,7 @@ impl SettingsState {
             HitAction::RemoveAppHotkey(i) => {
                 if i < self.draft.app_hotkeys.len() {
                     self.draft.app_hotkeys.remove(i);
+                    self.hotkey_counts_dirty = true;
                     self.recording = None;
                 }
             }
@@ -1323,6 +1512,7 @@ impl SettingsState {
             HitAction::RemoveDeviceHotkey(i) => {
                 if i < self.draft.device_hotkeys.len() {
                     self.draft.device_hotkeys.remove(i);
+                    self.hotkey_counts_dirty = true;
                     self.recording = None;
                 }
             }
@@ -1372,7 +1562,7 @@ impl SettingsState {
         unsafe {
             SetTextColor(hdc, col);
             let w = wide(text);
-            DrawTextW(hdc, w.as_ptr(), (w.len() as i32) - 1, &mut rc, fmt | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(hdc, w.as_ptr(), (w.len() as i32) - 1, &mut rc, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
     }
 
@@ -1394,8 +1584,7 @@ impl SettingsState {
         let w = (cr.right - cr.left).max(1);
         let h = (cr.bottom - cr.top).max(1);
 
-        let dark = effective_is_dark(self.draft.theme_mode);
-        let pal = Palette::for_mode(dark);
+        let pal = self.cached_palette;
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
         let sc = |v: i32| ((v as f32) * s).round() as i32;
@@ -1406,10 +1595,35 @@ impl SettingsState {
         let f_body = self.gdi.f_body;
         let f_bold = self.gdi.f_bold;
         let f_mdl2 = self.gdi.f_mdl2_sm;
-        let dup_counts = self.collect_hotkey_counts();
+        if self.tab == SettingsTab::Hotkeys {
+            self.ensure_hotkey_counts();
+        }
+        let dup_counts = &self.cached_hotkey_counts;
         let now_tick = unsafe { GetTickCount64() };
         let show_app_hint = now_tick < self.app_pick_hint_until;
+        let app_limit_hit = self.draft.app_hotkeys.len() >= crate::ui::MAX_APP_HOTKEYS;
         let show_apply_ok = now_tick < self.apply_feedback_until;
+        let ico_sz = sc(18).max(16);
+        let profile_rows = if self.tab == SettingsTab::DevicesAndLimits {
+            let rows = build_device_profile_rows(&self.devices, &self.draft.device_mics);
+            for prow in &rows {
+                if let Some(idx) = prow.active_dev_idx {
+                    let d = &self.devices[idx];
+                    let spec = self.draft.get_device_icon_spec(&d.id);
+                    if let Some(c) = self.dev_icon_previews.iter_mut().find(|c| {
+                        c.dev_id.eq_ignore_ascii_case(&d.id)
+                            && c.spec == spec
+                            && c.icon_path == d.icon_path
+                            && c.size_px == ico_sz
+                    }) {
+                        c.last_used = now_tick;
+                    }
+                }
+            }
+            rows
+        } else {
+            Vec::new()
+        };
 
         unsafe {
             SetBkMode(mem_dc, TRANSPARENT_BK);
@@ -1491,11 +1705,11 @@ impl SettingsState {
                 SettingsTab::Hotkeys => {
                     let banner = if !self.hotkey_failures.is_empty() { row_h + sc(8) } else { 0 };
                     let hint = if show_app_hint { row_h } else { 0 };
-                    banner + 9 * row_h + sc(6) + row_h + (self.draft.app_hotkeys.len() as i32) * row_h + hint + sc(6) + row_h + (self.draft.device_hotkeys.len() as i32) * 2 * row_h + sc(14)
+                    let lim_warn = if app_limit_hit { row_h } else { 0 };
+                    banner + 9 * row_h + sc(6) + row_h + (self.draft.app_hotkeys.len() as i32) * row_h + hint + lim_warn + sc(6) + row_h + (self.draft.device_hotkeys.len() as i32) * 2 * row_h + sc(14)
                 }
                 SettingsTab::Osd => 7 * row_h + sc(22),
                 SettingsTab::DevicesAndLimits => {
-                    let profile_rows = build_device_profile_rows(&self.devices, &self.draft.device_mics);
                     let mic_row_h = sc(30);
                     let profile_block_h = if profile_rows.is_empty() {
                         row_h
@@ -1544,7 +1758,14 @@ impl SettingsState {
             let rx = card_rc.right - sc(16) - if self.max_scroll > 0 { sc(10) } else { 0 };
             let mut y = card_rc.top + sc(12) - self.scroll_y;
             let saved_clip = SaveDC(mem_dc);
-            IntersectClipRect(mem_dc, card_rc.left + 1, card_rc.top + 1, card_rc.right - 1, card_rc.bottom - 1);
+            let clip_l = card_rc.left + 1;
+            let clip_t = card_rc.top + 1;
+            let clip_r = card_rc.right - 1;
+            let clip_b = card_rc.bottom - 1;
+            IntersectClipRect(mem_dc, clip_l, clip_t, clip_r, clip_b);
+            if let Some(ref g) = gp {
+                g.set_clip_rect(clip_l, clip_t, clip_r - clip_l, clip_b - clip_t);
+            }
 
             let push_clipped = |hits: &mut Vec<Hit>, rc: Rect, action: HitAction| -> Option<usize> {
                 intersect_rect(rc, card_rc).map(|cr_hit| {
@@ -1873,6 +2094,21 @@ impl SettingsState {
                         SelectObject(mem_dc, f_body);
                     }
                     y += row_h;
+                    if app_limit_hit {
+                        if row_vis(y) {
+                            Self::draw_text(
+                                mem_dc,
+                                tr(
+                                    "Достигнут лимит: не более 130 хоткеев для приложений",
+                                    "Limit reached: maximum 130 per-app hotkeys",
+                                ),
+                                Rect { left: lx, top: y, right: rx, bottom: y + row_h },
+                                pal.warning_text.colorref(),
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
+                        }
+                        y += row_h;
+                    }
                     if show_app_hint {
                         if row_vis(y) {
                             Self::draw_text(
@@ -2236,27 +2472,31 @@ impl SettingsState {
                         SelectObject(mem_dc, f_body);
                     }
                     y += row_h;
-                    let profile_rows = build_device_profile_rows(&self.devices, &self.draft.device_mics);
                     let mic_row_h = sc(30);
                     if profile_rows.is_empty() {
                         if row_vis(y) {
                             Self::draw_text(mem_dc, tr("Нет активных устройств", "No active devices"), Rect { left: lx, top: y, right: rx, bottom: y + row_h }, pal.text_dim.colorref(), DT_LEFT);
                         }
                     } else {
-                        let ico_sz = sc(18).max(16);
-                        for prow in profile_rows {
+                        for prow in &profile_rows {
                             if row_vis(y) {
                                 if let Some(idx) = prow.active_dev_idx {
-                                    let (dev_id, dev_name, dev_ip, dev_ff) = {
+                                    let (dev_id, dev_name, dev_ip) = {
                                         let d = &self.devices[idx];
-                                        (d.id.clone(), d.name.clone(), d.icon_path.clone(), d.form_factor)
+                                        (d.id.clone(), d.name.clone(), d.icon_path.clone())
                                     };
-                                    let spec = self.draft.get_device_icon_spec(&dev_id).to_string();
-                                    let key = (idx, spec.clone(), ico_sz);
-                                    let hicon = *self
+                                    let spec = self.draft.get_device_icon_spec(&dev_id);
+                                    let hicon = self
                                         .dev_icon_previews
-                                        .entry(key)
-                                        .or_insert_with(|| icons::load_device_hicon(&spec, &dev_ip, dev_ff, ico_sz));
+                                        .iter()
+                                        .find(|c| {
+                                            c.dev_id.eq_ignore_ascii_case(&dev_id)
+                                                && c.spec == spec
+                                                && c.icon_path == dev_ip
+                                                && c.size_px == ico_sz
+                                        })
+                                        .map(|c| c.hicon)
+                                        .unwrap_or(ptr::null_mut());
                                     if !hicon.is_null() {
                                         DrawIconEx(
                                             mem_dc,
@@ -2375,9 +2615,12 @@ impl SettingsState {
                                     g.stroke_round_rect(mic_rc.left as f32, mic_rc.top as f32, (mic_rc.right - mic_rc.left) as f32, (mic_rc.bottom - mic_rc.top) as f32, sc(5) as f32, if m_hov || m_prs { 1.2 } else { 1.0 }, bc);
                                 }
                                 let (glyph_col, txt_col) = match mic_state {
-                                    1 => (pal.accent.colorref(), pal.text.colorref()),
+                                    1 => (pal.accent_text.colorref(), pal.text.colorref()),
                                     2 => (pal.danger.colorref(), pal.danger.colorref()),
-                                    _ => (pal.text_dim.colorref(), pal.text_dim.colorref()),
+                                    _ => {
+                                        let c = if m_hov || m_prs { pal.text.colorref() } else { pal.text_dim.colorref() };
+                                        (c, c)
+                                    }
                                 };
                                 let mic_ico_rc = Rect { left: mic_rc.left + sc(6), top: mic_rc.top, right: mic_rc.left + sc(26), bottom: mic_rc.bottom };
                                 let chev_rc = Rect { left: mic_rc.right - sc(24), top: mic_rc.top, right: mic_rc.right - sc(4), bottom: mic_rc.bottom };
@@ -2393,6 +2636,9 @@ impl SettingsState {
             }
 
             RestoreDC(mem_dc, saved_clip);
+            if let Some(ref g) = gp {
+                g.reset_clip();
+            }
 
             // Interactive Fluent scrollbar
             if self.max_scroll > 0 {
@@ -2501,24 +2747,91 @@ impl SettingsState {
     }
 }
 
+unsafe fn warm_settings_dev_icons_outside_borrow(hwnd: *mut c_void) {
+    let dpi = GetDpiForWindow(hwnd);
+    let s = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
+    let ico_sz = (((18.0 * s).round()) as i32).max(16);
+    let Some(missing) = with_settings_ref(|st| {
+        if st.tab != SettingsTab::DevicesAndLimits {
+            return Vec::new();
+        }
+        st.devices
+            .iter()
+            .filter_map(|d| {
+                let spec = st.draft.get_device_icon_spec(&d.id);
+                let cached = st.dev_icon_previews.iter().any(|c| {
+                    c.dev_id.eq_ignore_ascii_case(&d.id)
+                        && c.spec == spec
+                        && c.icon_path == d.icon_path
+                        && c.size_px == ico_sz
+                });
+                if cached {
+                    None
+                } else {
+                    Some((d.id.clone(), spec.to_string(), d.icon_path.clone(), d.form_factor))
+                }
+            })
+            .collect::<Vec<_>>()
+    }) else {
+        return;
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let now = GetTickCount64();
+    // Extract DLL/file icons outside any SETTINGS borrow to avoid STA reentrant aliasing UB.
+    let mut loaded = Vec::with_capacity(missing.len());
+    for (dev_id, spec, icon_path, ff) in missing {
+        let h = icons::load_device_hicon(&spec, &icon_path, ff, ico_sz);
+        loaded.push((dev_id, spec, icon_path, h));
+    }
+    if with_settings_mut(|st| {
+        for (dev_id, spec, icon_path, h) in loaded.drain(..) {
+            st.insert_dev_preview(dev_id, spec, icon_path, ico_sz, h, now);
+        }
+    })
+    .is_none()
+    {
+        for (_, _, _, h) in loaded {
+            if !h.is_null() {
+                DestroyIcon(h);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
     if msg == WM_CLOSE {
-        DestroyWindow(hwnd);
+        if settings_is_borrowed() {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else {
+            DestroyWindow(hwnd);
+        }
         return 0;
     }
     if msg == WM_DESTROY {
         KillTimer(hwnd, TIMER_APP_HINT);
         KillTimer(hwnd, TIMER_APPLY_FEEDBACK);
-        if !SETTINGS.is_null() {
-            let mut owned = Box::from_raw(SETTINGS);
-            SETTINGS = ptr::null_mut();
+        SETTINGS_HWND.set(ptr::null_mut());
+        let taken = SETTINGS.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()));
+        if let Some(mut owned) = taken {
+            SETTINGS_DEFERRED_DESTROY.set(false);
             owned.gdi.destroy();
             owned.clear_dev_icon_previews();
             (owned.on_close)();
+        } else if settings_is_borrowed() {
+            SETTINGS_DEFERRED_DESTROY.set(true);
         }
         return 0;
     }
     if msg == WM_DPICHANGED {
+        if with_settings_mut(|st| st.clear_dev_icon_previews()).is_none() {
+            SETTINGS_PENDING_DPI_CLEAR.set(true);
+            PostMessageW(hwnd, WM_SETTINGS_DEFERRED_REPAINT, 0, 0);
+        }
         if l != 0 {
             let nr = &*(l as *const Rect);
             SetWindowPos(
@@ -2534,14 +2847,84 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
         }
         return 0;
     }
-    if SETTINGS.is_null() {
+    if settings_is_none() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    if settings_is_borrowed() {
+        match msg {
+            WM_PAINT => {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                PostMessageW(hwnd, WM_SETTINGS_DEFERRED_REPAINT, 0, 0);
+                return 0;
+            }
+            WM_SETTINGCHANGE => {
+                if crate::ui::is_theme_setting_change(l) {
+                    PostMessageW(hwnd, WM_SETTINGS_DEFERRED_THEME, 0, 0);
+                }
+                return 0;
+            }
+            WM_ACTIVATE => {
+                if (w & 0xFFFF) == 0 {
+                    PostMessageW(hwnd, WM_SETTINGS_DEFERRED_DEACTIVATE, 0, 0);
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                PostMessageW(hwnd, WM_LBUTTONUP, w, l);
+                return 0;
+            }
+            WM_TIMER => {
+                if w == TIMER_APP_HINT || w == TIMER_APPLY_FEEDBACK {
+                    SetTimer(hwnd, w, 50, ptr::null_mut());
+                }
+                return 0;
+            }
+            WM_SIZE => {
+                PostMessageW(hwnd, WM_SETTINGS_DEFERRED_REPAINT, 0, 0);
+                return 0;
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
     match msg {
-        WM_SETTINGCHANGE => {
-            let tm = (*SETTINGS).draft.theme_mode;
-            apply_dwm_frame(hwnd, effective_is_dark(tm));
+        WM_SETTINGS_DEFERRED_REPAINT => {
+            if SETTINGS_PENDING_DPI_CLEAR.replace(false) {
+                let _ = with_settings_mut(|st| st.clear_dev_icon_previews());
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_SETTINGS_DEFERRED_THEME => {
+            apply_theme_change_from_settings(hwnd);
+            0
+        }
+        WM_SETTINGS_DEFERRED_DEACTIVATE => {
+            if GetForegroundWindow() != hwnd {
+                with_settings_mut(|st| {
+                    st.recording = None;
+                    st.focused_text = None;
+                    st.text_sel_all = false;
+                    st.reset_confirm = false;
+                    st.step_scrub = None;
+                    if st.editing_step.is_some() {
+                        st.commit_active_step();
+                    }
+                });
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if !crate::ui::is_theme_setting_change(l) {
+                return 0;
+            }
+            apply_theme_change_from_settings(hwnd);
             0
         }
         WM_TIMER => {
@@ -2550,33 +2933,33 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 InvalidateRect(hwnd, ptr::null(), 0);
             } else if w == TIMER_APPLY_FEEDBACK {
                 KillTimer(hwnd, TIMER_APPLY_FEEDBACK);
-                if !SETTINGS.is_null() {
-                    (*SETTINGS).apply_feedback_until = 0;
-                }
+                let _ = with_settings_mut(|st| st.apply_feedback_until = 0);
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_ACTIVATE => {
             if (w & 0xFFFF) == 0 {
-                let st = &mut *SETTINGS;
-                st.recording = None;
-                st.focused_text = None;
-                st.text_sel_all = false;
-                st.reset_confirm = false;
-                st.step_scrub = None;
-                if st.editing_step.is_some() {
-                    st.commit_active_step();
-                }
+                with_settings_mut(|st| {
+                    st.recording = None;
+                    st.focused_text = None;
+                    st.text_sel_all = false;
+                    st.reset_confirm = false;
+                    st.step_scrub = None;
+                    if st.editing_step.is_some() {
+                        st.commit_active_step();
+                    }
+                });
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_CAPTURECHANGED => {
-            let st = &mut *SETTINGS;
-            st.scroll_drag = None;
-            st.step_scrub = None;
-            st.pressed_idx = None;
+            with_settings_mut(|st| {
+                st.scroll_drag = None;
+                st.step_scrub = None;
+                st.pressed_idx = None;
+            });
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -2596,124 +2979,138 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             }
             0
         }
-        WM_ERASEBKGND => 1,
         WM_PAINT => {
-            let st = &mut *SETTINGS;
-            st.paint();
+            warm_settings_dev_icons_outside_borrow(hwnd);
+            let _ = with_settings_mut(|st| st.paint());
             0
         }
         WM_SETCURSOR => {
             if (l as u32 & 0xFFFF) == HTCLIENT {
-                let st = &*SETTINGS;
                 let mut pt = Point::default();
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                let cid = if st.step_scrub.is_some() {
-                    IDC_SIZEWE
-                } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
-                    match hit.action {
-                        HitAction::FocusText(_) => IDC_IBEAM,
-                        HitAction::EditStepper(id) => {
-                            if st.editing_step.as_ref().is_some_and(|(eid, _, _, _)| *eid == id) {
-                                IDC_IBEAM
-                            } else {
-                                IDC_SIZEWE
+                let cid_opt = with_settings_ref(|st| {
+                    if st.step_scrub.is_some() {
+                        IDC_SIZEWE
+                    } else if let Some(hit) = st.hits.iter().find(|h| in_rect(h.rc, pt.x, pt.y)) {
+                        match hit.action {
+                            HitAction::FocusText(_) => IDC_IBEAM,
+                            HitAction::EditStepper(id) => {
+                                if st.editing_step.as_ref().is_some_and(|(eid, _, _, _)| *eid == id) {
+                                    IDC_IBEAM
+                                } else {
+                                    IDC_SIZEWE
+                                }
                             }
+                            _ => IDC_HAND,
                         }
-                        _ => IDC_HAND,
+                    } else {
+                        IDC_ARROW
                     }
-                } else {
-                    IDC_ARROW
-                };
-                let hc = LoadCursorW(ptr::null_mut(), cid);
-                if !hc.is_null() {
-                    SetCursor(hc);
+                });
+                if let Some(cid) = cid_opt {
+                    let hc = LoadCursorW(ptr::null_mut(), cid);
+                    if !hc.is_null() {
+                        SetCursor(hc);
+                    }
+                    return 1;
                 }
-                return 1;
             }
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_MOUSEMOVE => {
-            let st = &mut *SETTINGS;
-            if !st.tracking_mouse {
-                let mut tme = TrackMouseEvent {
-                    cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
-                    dw_flags: TME_LEAVE,
-                    hwnd_track: hwnd,
-                    dw_hover_time: 0,
-                };
-                if TrackMouseEvent(&mut tme) != 0 {
-                    st.tracking_mouse = true;
+            let need_inval = with_settings_mut(|st| {
+                if !st.tracking_mouse {
+                    let mut tme = TrackMouseEvent {
+                        cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+                        dw_flags: TME_LEAVE,
+                        hwnd_track: hwnd,
+                        dw_hover_time: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        st.tracking_mouse = true;
+                    }
                 }
-            }
-            let x = (l as u32 & 0xFFFF) as i16 as i32;
-            let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
-            if let Some((track_top, track_h, thumb_h)) = st.scroll_drag {
-                let usable = (track_h - thumb_h).max(1) as f32;
-                let frac = (((y - track_top) as f32) - (thumb_h as f32) * 0.5).clamp(0.0, usable) / usable;
-                let ns = (frac * (st.max_scroll as f32)).round() as i32;
-                if ns != st.scroll_y {
-                    st.scroll_y = ns.clamp(0, st.max_scroll);
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                let x = (l as u32 & 0xFFFF) as i16 as i32;
+                let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some((track_top, track_h, thumb_h)) = st.scroll_drag {
+                    let usable = (track_h - thumb_h).max(1) as f32;
+                    let frac = (((y - track_top) as f32) - (thumb_h as f32) * 0.5).clamp(0.0, usable) / usable;
+                    let ns = (frac * (st.max_scroll as f32)).round() as i32;
+                    if ns != st.scroll_y {
+                        st.scroll_y = ns.clamp(0, st.max_scroll);
+                        return true;
+                    }
+                    return false;
                 }
-                return 0;
-            }
-            if st.step_scrub.is_some() {
-                let mut pt = Point::default();
-                GetCursorPos(&mut pt);
-                let s = st.scale();
-                let fine = GetKeyState(VK_SHIFT) < 0;
-                let fast = GetKeyState(VK_CONTROL) < 0;
-                let mut changed = false;
-                if let Some(ref mut sc) = st.step_scrub {
-                    if !sc.moved {
-                        if (pt.x - sc.start_x).abs() >= scrub_threshold_px(s) {
-                            sc.moved = true;
-                            sc.last_x = pt.x;
-                            sc.accum = 0.0;
-                            changed = true;
-                        }
-                    } else {
-                        let dx = pt.x - sc.last_x;
-                        sc.last_x = pt.x;
-                        let rate = step_scrub_rate(&st.draft, sc.id);
-                        let step = advance_scrub_accum(&mut sc.accum, dx, s, rate, fine, fast);
-                        if step != 0 {
-                            if apply_step_scrub_delta(&mut st.draft, sc.id, step) {
-                                changed = true;
-                            } else {
+                if st.step_scrub.is_some() {
+                    let mut pt = Point::default();
+                    GetCursorPos(&mut pt);
+                    let s = st.scale();
+                    let fine = GetKeyState(VK_SHIFT) < 0;
+                    let fast = GetKeyState(VK_CONTROL) < 0;
+                    let mut changed = false;
+                    if let Some(ref mut sc) = st.step_scrub {
+                        if !sc.moved {
+                            if (pt.x - sc.start_x).abs() >= scrub_threshold_px(s) {
+                                sc.moved = true;
+                                sc.last_x = pt.x;
                                 sc.accum = 0.0;
+                                changed = true;
+                            }
+                        } else {
+                            let dx = pt.x - sc.last_x;
+                            sc.last_x = pt.x;
+                            let rate = step_scrub_rate(&st.draft, sc.id);
+                            let step = advance_scrub_accum(&mut sc.accum, dx, s, rate, fine, fast);
+                            if step != 0 {
+                                if apply_step_scrub_delta(&mut st.draft, sc.id, step) {
+                                    changed = true;
+                                } else {
+                                    sc.accum = 0.0;
+                                }
                             }
                         }
                     }
+                    if changed {
+                        st.apply_feedback_until = 0;
+                        return true;
+                    }
+                    return false;
                 }
-                if changed {
-                    st.apply_feedback_until = 0;
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                let nh = st.hits.iter().position(|hit| in_rect(hit.rc, x, y));
+                if nh != st.hover_idx {
+                    st.hover_idx = nh;
+                    return true;
                 }
-                return 0;
-            }
-            let nh = st.hits.iter().position(|hit| in_rect(hit.rc, x, y));
-            if nh != st.hover_idx {
-                st.hover_idx = nh;
+                false
+            })
+            .unwrap_or(false);
+            if need_inval {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_MOUSELEAVE => {
-            let st = &mut *SETTINGS;
-            st.tracking_mouse = false;
-            if st.hover_idx.is_some() || st.pressed_idx.is_some() {
-                st.hover_idx = None;
-                st.pressed_idx = None;
+            let need_inval = with_settings_mut(|st| {
+                st.tracking_mouse = false;
+                if st.hover_idx.is_some() || st.pressed_idx.is_some() {
+                    st.hover_idx = None;
+                    st.pressed_idx = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if need_inval {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            let mut need_capture = false;
-            {
-                let st = &mut *SETTINGS;
+            let need_capture = with_settings_mut(|st| {
+                let mut capture = false;
                 let x = (l as u32 & 0xFFFF) as i16 as i32;
                 let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
                 let hit_pos = st.hits.iter().position(|hit| in_rect(hit.rc, x, y));
@@ -2726,7 +3123,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                             let usable = (track_h - thumb_h).max(1) as f32;
                             let frac = (((y - track_top) as f32) - (thumb_h as f32) * 0.5).clamp(0.0, usable) / usable;
                             st.scroll_y = ((frac * (st.max_scroll as f32)).round() as i32).clamp(0, st.max_scroll);
-                            need_capture = true;
+                            capture = true;
                         }
                         HitAction::EditStepper(id) => {
                             let same_edit = st.editing_step.as_ref().is_some_and(|(eid, _, _, _)| *eid == id);
@@ -2749,7 +3146,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                     accum: 0.0,
                                     moved: false,
                                 });
-                                need_capture = true;
+                                capture = true;
                             }
                         }
                         HitAction::FocusText(_) => {
@@ -2767,15 +3164,16 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     st.reset_confirm = false;
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
-            }
+                capture
+            })
+            .unwrap_or(false);
             if need_capture {
                 SetCapture(hwnd);
             }
             0
         }
         WM_LBUTTONUP => {
-            let (need_release, post_act) = {
-                let st = &mut *SETTINGS;
+            let Some((need_release, post_act)) = with_settings_mut(|st| {
                 let x = (l as u32 & 0xFFFF) as i16 as i32;
                 let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
                 let was_scrolling = st.scroll_drag.take().is_some();
@@ -2803,6 +3201,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 (was_scrolling || was_scrubbing, pa)
+            }) else {
+                return 0;
             };
             if need_release {
                 ReleaseCapture();
@@ -2818,50 +3218,129 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     }
                     PostAction::SaveAndStay(cb, cfg) => {
                         cb(cfg);
-                        if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                            let st = &mut *SETTINGS;
-                            if st.startup_err.is_none() {
-                                st.apply_feedback_until = GetTickCount64().saturating_add(1600);
+                        if IsWindow(hwnd) != 0 {
+                            let set_timer = with_settings_mut(|st| {
+                                if st.startup_err.is_none() {
+                                    st.apply_feedback_until = GetTickCount64().saturating_add(1600);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                            if set_timer {
                                 SetTimer(hwnd, TIMER_APPLY_FEEDBACK, 1650, ptr::null_mut());
                                 InvalidateRect(hwnd, ptr::null(), 0);
                             }
                         }
                     }
                     PostAction::ApplyThemeFrame(dark) => {
-                        apply_dwm_frame(hwnd, dark);
+                        let need = with_settings_mut(|st| {
+                            if st.last_dwm_dark != Some(dark) {
+                                st.last_dwm_dark = Some(dark);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if need {
+                            apply_dwm_frame(hwnd, dark);
+                        }
                     }
                     PostAction::SetTitle(title) => {
                         SetWindowTextW(hwnd, wide(title).as_ptr());
                     }
                     PostAction::ApplyThemeAndTitle(dark, title) => {
-                        apply_dwm_frame(hwnd, dark);
+                        let need = with_settings_mut(|st| {
+                            if st.last_dwm_dark != Some(dark) {
+                                st.last_dwm_dark = Some(dark);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if need {
+                            apply_dwm_frame(hwnd, dark);
+                        }
                         SetWindowTextW(hwnd, wide(title).as_ptr());
                     }
                     PostAction::PreviewOsd(cb, snap) => {
                         cb(snap);
                     }
-                    PostAction::PickAppToAdd => {
-                        let candidates: Vec<(String, String)> = {
-                            let st = &*SETTINGS;
-                            audio::list_sessions(None, &st.draft)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|s| !s.is_system_sounds && !st.draft.app_hotkeys.iter().any(|h| h.target_key == s.key))
-                                .map(|s| (s.key, s.display_name))
-                                .collect()
+                    PostAction::LoadTabDevices(t) => {
+                        // Load COM devices outside any SETTINGS borrow to avoid STA reentrant aliasing/UAF.
+                        let devs = audio::list_playback_devices().unwrap_or_default();
+                        let caps = if t == SettingsTab::DevicesAndLimits {
+                            Some(audio::list_capture_devices().unwrap_or_default())
+                        } else {
+                            None
                         };
+                        let updated = with_settings_mut(|st| {
+                            if st.tab == t {
+                                st.devices = devs;
+                                if let Some(c) = caps {
+                                    st.capture_devices = c;
+                                }
+                                st.clear_dev_icon_previews();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if updated && IsWindow(hwnd) != 0 {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                    PostAction::PickAppToAdd => {
+                        let Some((limit_hit, draft_snap, existing_keys)) = with_settings_ref(|st| {
+                            let keys: Vec<String> = st
+                                .draft
+                                .app_hotkeys
+                                .iter()
+                                .map(|h| audio::unicode_key(&h.target_key))
+                                .collect();
+                            (
+                                st.draft.app_hotkeys.len() >= crate::ui::MAX_APP_HOTKEYS,
+                                st.draft.clone(),
+                                keys,
+                            )
+                        }) else {
+                            return 0;
+                        };
+                        if limit_hit {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                            return 0;
+                        }
+                        // Call out-of-proc COM list_sessions with NO active SETTINGS borrow.
+                        let candidates: Vec<(String, String)> = audio::list_sessions(None, &draft_snap)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|s| {
+                                let sk = audio::unicode_key(&s.key);
+                                !s.is_system_sounds && !existing_keys.iter().any(|k| *k == sk)
+                            })
+                            .map(|s| (s.key, s.display_name))
+                            .collect();
                         if candidates.is_empty() {
-                            if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                                let st = &mut *SETTINGS;
-                                st.app_pick_hint_until = GetTickCount64().saturating_add(4000);
-                                SetTimer(hwnd, TIMER_APP_HINT, 4050, ptr::null_mut());
-                                InvalidateRect(hwnd, ptr::null(), 0);
+                            if IsWindow(hwnd) != 0 {
+                                if with_settings_mut(|st| {
+                                    st.app_pick_hint_until = GetTickCount64().saturating_add(4000);
+                                })
+                                .is_some()
+                                {
+                                    SetTimer(hwnd, TIMER_APP_HINT, 4050, ptr::null_mut());
+                                    InvalidateRect(hwnd, ptr::null(), 0);
+                                }
                             }
                         } else {
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
                                 for (i, (_, label)) in candidates.iter().enumerate() {
-                                    AppendMenuW(menu, MF_STRING, 100 + i, wide(label).as_ptr());
+                                    let esc = crate::ui::escape_menu_amp(label);
+                                    AppendMenuW(menu, MF_STRING, 100 + i, wide(&esc).as_ptr());
                                 }
                                 let mut pt = Point::default();
                                 GetCursorPos(&mut pt);
@@ -2869,43 +3348,47 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                                    let st = &mut *SETTINGS;
-                                    st.pressed_idx = None;
-                                    if cmd >= 100 {
-                                        if let Some((key, label)) = candidates.get(cmd - 100) {
-                                            if !st.draft.app_hotkeys.iter().any(|h| h.target_key == *key) {
-                                                st.draft.app_hotkeys.push(EntityHotkey {
-                                                    target_key: key.clone(),
-                                                    label: label.clone(),
-                                                    primary_hotkey: String::new(),
-                                                    secondary_hotkey: String::new(),
-                                                    mute_hotkey: String::new(),
-                                                    vol_up_hotkey: String::new(),
-                                                    vol_down_hotkey: String::new(),
-                                                });
+                                if IsWindow(hwnd) != 0 {
+                                    with_settings_mut(|st| {
+                                        st.pressed_idx = None;
+                                        if cmd >= 100 && st.draft.app_hotkeys.len() < crate::ui::MAX_APP_HOTKEYS {
+                                            if let Some((key, label)) = candidates.get(cmd - 100) {
+                                                let key_norm = audio::unicode_key(key);
+                                                if !st.draft.app_hotkeys.iter().any(|h| audio::unicode_key(&h.target_key) == key_norm) {
+                                                    st.draft.app_hotkeys.push(EntityHotkey {
+                                                        target_key: key.clone(),
+                                                        label: label.clone(),
+                                                        primary_hotkey: String::new(),
+                                                        secondary_hotkey: String::new(),
+                                                        mute_hotkey: String::new(),
+                                                        vol_up_hotkey: String::new(),
+                                                        vol_down_hotkey: String::new(),
+                                                    });
+                                                    st.hotkey_counts_dirty = true;
+                                                }
                                             }
                                         }
-                                    }
+                                    });
                                     InvalidateRect(hwnd, ptr::null(), 0);
                                 }
                             }
                         }
                     }
                     PostAction::PickDeviceToAdd => {
-                        let candidates: Vec<(String, String)> = {
-                            let st = &*SETTINGS;
+                        let candidates: Vec<(String, String)> = with_settings_ref(|st| {
                             st.devices
                                 .iter()
                                 .filter(|d| !st.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(&d.id)))
                                 .map(|d| (d.id.clone(), d.name.clone()))
                                 .collect()
-                        };
+                        })
+                        .unwrap_or_default();
                         if !candidates.is_empty() {
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
                                 for (i, (_, label)) in candidates.iter().enumerate() {
-                                    AppendMenuW(menu, MF_STRING, 200 + i, wide(label).as_ptr());
+                                    let esc = crate::ui::escape_menu_amp(label);
+                                    AppendMenuW(menu, MF_STRING, 200 + i, wide(&esc).as_ptr());
                                 }
                                 let mut pt = Point::default();
                                 GetCursorPos(&mut pt);
@@ -2913,24 +3396,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                                    let st = &mut *SETTINGS;
-                                    st.pressed_idx = None;
-                                    if cmd >= 200 {
-                                        if let Some((id, label)) = candidates.get(cmd - 200) {
-                                            if !st.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(id)) {
-                                                st.draft.device_hotkeys.push(EntityHotkey {
-                                                    target_key: id.clone(),
-                                                    label: label.clone(),
-                                                    primary_hotkey: String::new(),
-                                                    secondary_hotkey: String::new(),
-                                                    mute_hotkey: String::new(),
-                                                    vol_up_hotkey: String::new(),
-                                                    vol_down_hotkey: String::new(),
-                                                });
+                                if IsWindow(hwnd) != 0 {
+                                    with_settings_mut(|st| {
+                                        st.pressed_idx = None;
+                                        if cmd >= 200 {
+                                            if let Some((id, label)) = candidates.get(cmd - 200) {
+                                                if !st.draft.device_hotkeys.iter().any(|h| h.target_key.eq_ignore_ascii_case(id)) {
+                                                    st.draft.device_hotkeys.push(EntityHotkey {
+                                                        target_key: id.clone(),
+                                                        label: label.clone(),
+                                                        primary_hotkey: String::new(),
+                                                        secondary_hotkey: String::new(),
+                                                        mute_hotkey: String::new(),
+                                                        vol_up_hotkey: String::new(),
+                                                        vol_down_hotkey: String::new(),
+                                                    });
+                                                    st.hotkey_counts_dirty = true;
+                                                }
                                             }
                                         }
-                                    }
+                                    });
                                     InvalidateRect(hwnd, ptr::null(), 0);
                                 }
                             }
@@ -2939,8 +3424,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     PostAction::PickDeviceMic { output_id, output_name } => {
                         // Refresh live capture devices on open so newly plugged USB/BT mics appear immediately.
                         let fresh_caps = audio::list_capture_devices().unwrap_or_default();
-                        let (cur_mic_id, cur_mic_name, is_en) = {
-                            let st = &mut *SETTINGS;
+                        let Some((cur_mic_id, cur_mic_name, is_en)) = with_settings_mut(|st| {
                             st.capture_devices = fresh_caps.clone();
                             let linked = st.draft.get_device_mic(&output_id);
                             (
@@ -2948,6 +3432,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 linked.map(|m| m.mic_name.clone()).unwrap_or_default(),
                                 st.draft.language == AppLang::En,
                             )
+                        }) else {
+                            return 0;
                         };
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
@@ -2975,7 +3461,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                     cap.name.clone()
                                 };
                                 let flags = MF_STRING | if active { MF_CHECKED } else { 0 };
-                                AppendMenuW(menu, flags, 401 + i, wide(&disp).as_ptr());
+                                let esc = crate::ui::escape_menu_amp(&disp);
+                                AppendMenuW(menu, flags, 401 + i, wide(&esc).as_ptr());
                             }
                             if !found_cur {
                                 let base = if cur_mic_name.trim().is_empty() {
@@ -2988,7 +3475,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 } else {
                                     format!("{base} (отключен)")
                                 };
-                                AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, wide(&label).as_ptr());
+                                let esc = crate::ui::escape_menu_amp(&label);
+                                AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, wide(&esc).as_ptr());
                             }
                             if fresh_caps.is_empty() {
                                 AppendMenuW(
@@ -3004,28 +3492,28 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                             let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                             PostMessageW(hwnd, WM_NULL, 0, 0);
                             DestroyMenu(menu);
-                            if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                                let st = &mut *SETTINGS;
-                                st.pressed_idx = None;
-                                if cmd == 400 {
-                                    st.draft.set_device_mic(&output_id, output_name, String::new(), String::new());
-                                } else if cmd >= 401 {
-                                    if let Some(cap) = fresh_caps.get(cmd - 401) {
-                                        st.draft.set_device_mic(
-                                            &output_id,
-                                            output_name,
-                                            cap.id.clone(),
-                                            cap.name.clone(),
-                                        );
+                            if IsWindow(hwnd) != 0 {
+                                with_settings_mut(|st| {
+                                    st.pressed_idx = None;
+                                    if cmd == 400 {
+                                        st.draft.set_device_mic(&output_id, output_name, String::new(), String::new());
+                                    } else if cmd >= 401 {
+                                        if let Some(cap) = fresh_caps.get(cmd - 401) {
+                                            st.draft.set_device_mic(
+                                                &output_id,
+                                                output_name,
+                                                cap.id.clone(),
+                                                cap.name.clone(),
+                                            );
+                                        }
                                     }
-                                }
+                                });
                                 InvalidateRect(hwnd, ptr::null(), 0);
                             }
                         }
                     }
                     PostAction::PickDeviceIcon(dev_idx) => {
-                        let info_opt = {
-                            let st = &*SETTINGS;
+                        let info_opt = with_settings_ref(|st| {
                             st.devices.get(dev_idx).map(|d| {
                                 (
                                     d.id.clone(),
@@ -3033,7 +3521,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                     st.draft.language == AppLang::En,
                                 )
                             })
-                        };
+                        })
+                        .flatten();
                         if let Some((dev_id, cur_spec, is_en)) = info_opt {
                             let menu = CreatePopupMenu();
                             if !menu.is_null() {
@@ -3056,22 +3545,24 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                                 let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
-                                if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
-                                    (*SETTINGS).pressed_idx = None;
+                                if IsWindow(hwnd) != 0 {
+                                    with_settings_mut(|st| st.pressed_idx = None);
                                     if cmd >= 300 && cmd < 300 + icons::ICON_PRESETS.len() {
-                                        let st = &mut *SETTINGS;
                                         let preset_id = icons::ICON_PRESETS[cmd - 300].0;
-                                        st.draft.set_device_icon_spec(&dev_id, preset_id.to_string());
-                                        st.clear_dev_icon_previews();
+                                        with_settings_mut(|st| {
+                                            st.draft.set_device_icon_spec(&dev_id, preset_id.to_string());
+                                            st.clear_dev_icon_previews();
+                                        });
                                         InvalidateRect(hwnd, ptr::null(), 0);
                                     } else if cmd == 350 {
-                                        // Call modal file dialog with NO active &mut *SETTINGS borrow to avoid reentrant UB/UAF.
+                                        // Call modal file dialog with NO active SETTINGS borrow to avoid reentrant UB/UAF.
                                         let chosen_opt = icons::pick_ico_file_dialog(hwnd, is_en);
-                                        if !SETTINGS.is_null() && IsWindow(hwnd) != 0 {
+                                        if IsWindow(hwnd) != 0 {
                                             if let Some(chosen) = chosen_opt {
-                                                let st = &mut *SETTINGS;
-                                                st.draft.set_device_icon_spec(&dev_id, format!("file:{chosen}"));
-                                                st.clear_dev_icon_previews();
+                                                with_settings_mut(|st| {
+                                                    st.draft.set_device_icon_spec(&dev_id, format!("file:{chosen}"));
+                                                    st.clear_dev_icon_previews();
+                                                });
                                             }
                                             InvalidateRect(hwnd, ptr::null(), 0);
                                         }
@@ -3087,8 +3578,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             0
         }
         WM_MOUSEWHEEL => {
-            let scrolled = {
-                let st = &mut *SETTINGS;
+            let scrolled = with_settings_mut(|st| {
                 if st.editing_step.is_some() {
                     st.commit_active_step();
                 }
@@ -3104,7 +3594,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                     st.recalc_hover = true;
                 }
                 changed
-            };
+            })
+            .unwrap_or(false);
             InvalidateRect(hwnd, ptr::null(), 0);
             if scrolled {
                 UpdateWindow(hwnd);
@@ -3112,11 +3603,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if msg == WM_SYSKEYDOWN && w == 0x73 && GetKeyState(VK_MENU) < 0 && (*SETTINGS).recording.is_none() {
+            if msg == WM_SYSKEYDOWN && with_settings_ref(|st| st.recording.is_none()).unwrap_or(true) {
                 return DefWindowProcW(hwnd, msg, w, l);
             }
-            let should_close = {
-                let st = &mut *SETTINGS;
+            let should_close = with_settings_mut(|st| {
                 let ctrl = GetKeyState(VK_CONTROL) < 0;
                 if let Some(slot) = st.recording.clone() {
                     let mut mods = 0u32;
@@ -3290,73 +3780,74 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 } else {
                     w == VK_ESCAPE
                 }
-            };
+            })
+            .unwrap_or(false);
             if should_close {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             0
         }
         WM_CHAR => {
-            let st = &mut *SETTINGS;
-            if let Some((sid, ref mut txt, ref mut cur, ref mut sel_all)) = st.editing_step {
-                let allow_minus = stepper_allows_minus(sid);
-                if let Some(ch) = char::from_u32(w as u32) {
-                    if ch.is_ascii_digit() || (allow_minus && ch == '-') {
-                        if *sel_all {
-                            txt.clear();
-                            *cur = 0;
-                            *sel_all = false;
-                        }
-                        if ch == '-' {
-                            if !txt.starts_with('-') && *cur == 0 {
-                                txt.insert(0, '-');
-                                *cur = 1;
-                            }
-                        } else if txt.chars().count() < 8 {
-                            let b = byte_idx_at(txt, *cur);
-                            txt.insert(b, ch);
-                            *cur += 1;
-                        }
-                        InvalidateRect(hwnd, ptr::null(), 0);
-                    }
-                }
-                return 0;
-            }
-            if let Some(tf) = st.focused_text.clone() {
-                let sel_all = st.text_sel_all;
-                let target = match tf {
-                    TextField::SystemSoundsName => &mut st.draft.system_sounds_name,
-                    TextField::MusicAppName => &mut st.draft.music_app_name,
-                };
-                let mut cur = st.text_cursor.min(target.chars().count());
-                if w == VK_BACK {
-                    if sel_all {
-                        target.clear();
-                        st.text_cursor = 0;
-                        st.text_sel_all = false;
-                    } else if cur > 0 {
-                        let b0 = byte_idx_at(target, cur - 1);
-                        let b1 = byte_idx_at(target, cur);
-                        target.replace_range(b0..b1, "");
-                        st.text_cursor = cur - 1;
-                    }
-                } else if w >= 0x20 && w != 0x7F {
+            with_settings_mut(|st| {
+                if let Some((sid, ref mut txt, ref mut cur, ref mut sel_all)) = st.editing_step {
+                    let allow_minus = stepper_allows_minus(sid);
                     if let Some(ch) = char::from_u32(w as u32) {
+                        if ch.is_ascii_digit() || (allow_minus && ch == '-') {
+                            if *sel_all {
+                                txt.clear();
+                                *cur = 0;
+                                *sel_all = false;
+                            }
+                            if ch == '-' {
+                                if !txt.starts_with('-') && *cur == 0 {
+                                    txt.insert(0, '-');
+                                    *cur = 1;
+                                }
+                            } else if txt.chars().count() < 8 {
+                                let b = byte_idx_at(txt, *cur);
+                                txt.insert(b, ch);
+                                *cur += 1;
+                            }
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                    return;
+                }
+                if let Some(tf) = st.focused_text.clone() {
+                    let sel_all = st.text_sel_all;
+                    let target = match tf {
+                        TextField::SystemSoundsName => &mut st.draft.system_sounds_name,
+                        TextField::MusicAppName => &mut st.draft.music_app_name,
+                    };
+                    let mut cur = st.text_cursor.min(target.chars().count());
+                    if w == VK_BACK {
                         if sel_all {
                             target.clear();
-                            cur = 0;
+                            st.text_cursor = 0;
                             st.text_sel_all = false;
+                        } else if cur > 0 {
+                            let b0 = byte_idx_at(target, cur - 1);
+                            let b1 = byte_idx_at(target, cur);
+                            target.replace_range(b0..b1, "");
+                            st.text_cursor = cur - 1;
                         }
-                        if target.chars().count() < 260 {
-                            let b = byte_idx_at(target, cur);
-                            target.insert(b, ch);
-                            st.text_cursor = cur + 1;
+                    } else if w >= 0x20 && w != 0x7F {
+                        if let Some(ch) = char::from_u32(w as u32) {
+                            if sel_all {
+                                target.clear();
+                                cur = 0;
+                                st.text_sel_all = false;
+                            }
+                            if target.chars().count() < 260 {
+                                let b = byte_idx_at(target, cur);
+                                target.insert(b, ch);
+                                st.text_cursor = cur + 1;
+                            }
                         }
                     }
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
+            });
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
@@ -3490,5 +3981,71 @@ mod tests {
         assert_eq!(rows[1].output_id, "{out-off}");
         assert_eq!(rows[1].output_name, "Dock Speakers");
         assert_eq!(rows[1].active_dev_idx, None);
+    }
+
+    #[test]
+    fn settings_refcell_reentrancy_and_deferred_destroy_do_not_panic() {
+        static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn dummy_save(_: AppConfig) {}
+        fn dummy_close() {
+            CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        CLOSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        SETTINGS_DEFERRED_DESTROY.set(false);
+        SETTINGS_HWND.set(ptr::null_mut());
+        SETTINGS.with(|c| {
+            *c.borrow_mut() = Some(Box::new(SettingsState {
+                hwnd: ptr::null_mut(),
+                draft: AppConfig::default(),
+                launch_at_startup: false,
+                initial_launch_at_startup: false,
+                devices: Vec::new(),
+                capture_devices: Vec::new(),
+                dev_icon_previews: Vec::new(),
+                cached_palette: Palette::for_mode(false),
+                last_dwm_dark: None,
+                cached_hotkey_counts: HashMap::new(),
+                hotkey_counts_dirty: true,
+                gdi: SettingsGdiCache::empty(),
+                tab: SettingsTab::General,
+                hotkey_failures: Vec::new(),
+                recording: None,
+                focused_text: None,
+                text_cursor: 0,
+                text_sel_all: false,
+                editing_step: None,
+                step_scrub: None,
+                hits: Vec::new(),
+                hover_idx: None,
+                pressed_idx: None,
+                recalc_hover: false,
+                tracking_mouse: false,
+                scroll_y: 0,
+                max_scroll: 0,
+                scroll_drag: None,
+                reset_confirm: false,
+                app_pick_hint_until: 0,
+                apply_feedback_until: 0,
+                startup_err: None,
+                on_save: dummy_save,
+                on_close: dummy_close,
+                on_preview_osd: dummy_save,
+            }));
+        });
+        unsafe {
+            let outer = with_settings_mut(|_| {
+                assert!(settings_is_borrowed());
+                assert!(with_settings_mut(|_| 1u32).is_none());
+                assert!(with_settings_ref(|_| 1u32).is_none());
+                SETTINGS_DEFERRED_DESTROY.set(true);
+                drain_deferred_settings_destroy();
+                assert!(!CLOSED.load(std::sync::atomic::Ordering::SeqCst));
+                42u32
+            });
+            assert_eq!(outer, Some(42));
+            assert!(CLOSED.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(settings_is_none());
+            assert!(!SETTINGS_DEFERRED_DESTROY.get());
+        }
     }
 }

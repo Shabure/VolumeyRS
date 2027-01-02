@@ -50,6 +50,7 @@ const E_NOTFOUND: i32 = 0x8007_0490u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 const AUDCLNT_BUFFER_EMPTY: i32 = 0x0889_0001;
 const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32;
@@ -277,6 +278,19 @@ extern "system" {
     ) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn GetTickCount64() -> u64;
+    fn CreateEventW(
+        attrs: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn SetEvent(h_event: *mut c_void) -> i32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const *mut c_void,
+        wait_all: i32,
+        milliseconds: u32,
+    ) -> u32;
 }
 
 #[link(name = "user32")]
@@ -312,6 +326,14 @@ impl ComPtr {
         } else {
             Ok(ComPtr(out))
         }
+    }
+
+    #[inline]
+    unsafe fn clone_ref(&self) -> ComPtr {
+        type FnAddRef = unsafe extern "system" fn(*mut c_void) -> u32;
+        let func: FnAddRef = std::mem::transmute(self.vtbl(1));
+        let _ = func(self.0);
+        ComPtr(self.0)
     }
 }
 
@@ -413,7 +435,17 @@ fn create_enumerator() -> Result<ComPtr, i32> {
 
 thread_local! {
     static CACHED_ENUM: RefCell<Option<ComPtr>> = const { RefCell::new(None) };
-    static PID_EXE_CACHE: RefCell<HashMap<u32, (String, u64)>> = RefCell::new(HashMap::new());
+    static PID_EXE_CACHE: RefCell<HashMap<u32, (Option<String>, u64)>> = RefCell::new(HashMap::new());
+}
+
+pub fn cleanup_com_thread() {
+    CACHED_ENUM.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+    PID_EXE_CACHE.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+    unsafe { CoUninitialize() };
 }
 
 fn is_recoverable_com_service_err(hr: i32) -> bool {
@@ -427,14 +459,21 @@ fn with_enumerator<T, F>(mut f: F) -> Result<T, i32>
 where
     F: FnMut(&ComPtr) -> Result<T, i32>,
 {
-    let first = CACHED_ENUM.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        if opt.is_none() {
-            *opt = Some(create_enumerator()?);
-        }
-        let en = opt.as_ref().unwrap();
-        f(en)
+    let cached = CACHED_ENUM.with(|cell| {
+        cell.borrow().as_ref().map(|e| unsafe { e.clone_ref() })
     });
+    let en = match cached {
+        Some(e) => e,
+        None => {
+            let created = create_enumerator()?;
+            let dup = unsafe { created.clone_ref() };
+            CACHED_ENUM.with(|cell| {
+                *cell.borrow_mut() = Some(dup);
+            });
+            created
+        }
+    };
+    let first = f(&en);
     match first {
         Ok(v) => return Ok(v),
         Err(hr) if !is_recoverable_com_service_err(hr) => return Err(hr),
@@ -449,10 +488,6 @@ where
         });
     }
     res
-}
-
-pub fn clear_pid_exe_cache() {
-    PID_EXE_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 unsafe fn get_default_endpoint_for_flow(en: &ComPtr, flow: i32, role: i32) -> Result<ComPtr, i32> {
@@ -669,6 +704,7 @@ impl AgcHandle {
 enum SampleFmt {
     Float32,
     Pcm16,
+    Pcm24Packed,
     Pcm24In32,
     Pcm32,
 }
@@ -746,6 +782,22 @@ const LOOPBACK_STARTING: u32 = 0;
 const LOOPBACK_RUNNING: u32 = 1;
 const LOOPBACK_FAILED: u32 = 2;
 const LOOPBACK_INVALIDATED: u32 = 3;
+const MAX_FACTOR_HIST: usize = 128;
+
+pub(crate) fn should_record_factor(
+    hist: &VecDeque<(Instant, f32)>,
+    now: Instant,
+    latest_f: f32,
+) -> bool {
+    match hist.back() {
+        None => true,
+        Some(&(prev_ts, prev_f)) => {
+            (latest_f - prev_f).abs() > 1e-4
+                || now.saturating_duration_since(prev_ts) >= Duration::from_millis(5)
+        }
+    }
+}
+
 pub(crate) fn select_delayed_factor(
     hist: &mut VecDeque<(Instant, f32)>,
     now: Instant,
@@ -785,14 +837,170 @@ fn detect_external_base_edit(prev_base: f32, actual: f32, applied_factor: f32) -
 
 static LOOPBACK_GENERATION: AtomicU32 = AtomicU32::new(0);
 
+struct EventHandle(*mut c_void);
+
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+impl EventHandle {
+    fn new(manual_reset: bool) -> Option<Self> {
+        let h = unsafe { CreateEventW(ptr::null_mut(), if manual_reset { 1 } else { 0 }, 0, ptr::null()) };
+        if h.is_null() { None } else { Some(Self(h)) }
+    }
+
+    #[inline]
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
 /// Real-time WASAPI Loopback capture thread computing delayed pre-attenuation ITU-R BS.1770 K-weighted RMS & peak.
 pub struct LoopbackMeter {
     stop: Arc<AtomicBool>,
+    stopped_once: bool,
+    stop_event: Option<Arc<EventHandle>>,
     exited: Arc<AtomicBool>,
     state: Arc<AtomicU32>,
     rms_bits: Arc<AtomicU32>,
     peak_bits: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[inline]
+fn decode_soft_sample(s_raw: f32, inv_f: f32) -> f32 {
+    if s_raw.is_finite() && s_raw.abs() >= 3e-6 {
+        let x = s_raw * inv_f;
+        if x.abs() <= 1.0 {
+            x
+        } else {
+            x.signum() * (1.0 + (x.abs() - 1.0).tanh() * 0.5)
+        }
+    } else {
+        0.0
+    }
+}
+
+fn process_loopback_raw(
+    raw: &[u8],
+    frame_bytes: usize,
+    ch_cnt: usize,
+    sample_fmt: SampleFmt,
+    inv_f: f32,
+    kw: &mut KWeightFilter,
+    tick_peak: &mut f32,
+) -> f64 {
+    if frame_bytes == 0 || ch_cnt == 0 || raw.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    let inv_ch = 1.0 / (ch_cnt as f64);
+    match sample_fmt {
+        SampleFmt::Float32 => {
+            let need = ch_cnt * 4;
+            for frame in raw.chunks_exact(frame_bytes) {
+                if frame.len() < need {
+                    break;
+                }
+                let mut frame_e = 0.0f64;
+                for (ch, sbytes) in frame[..need].chunks_exact(4).enumerate() {
+                    let s_raw = f32::from_le_bytes([sbytes[0], sbytes[1], sbytes[2], sbytes[3]]);
+                    let s = decode_soft_sample(s_raw, inv_f);
+                    let a = s.abs().min(1.0);
+                    if a > *tick_peak { *tick_peak = a; }
+                    let kw_s = kw.process_sample(ch, s);
+                    frame_e += kw_s * kw_s;
+                }
+                sum_sq += frame_e * inv_ch;
+            }
+        }
+        SampleFmt::Pcm16 => {
+            let need = ch_cnt * 2;
+            for frame in raw.chunks_exact(frame_bytes) {
+                if frame.len() < need {
+                    break;
+                }
+                let mut frame_e = 0.0f64;
+                for (ch, sbytes) in frame[..need].chunks_exact(2).enumerate() {
+                    let s_raw = i16::from_le_bytes([sbytes[0], sbytes[1]]) as f32 / 32768.0;
+                    let s = decode_soft_sample(s_raw, inv_f);
+                    let a = s.abs().min(1.0);
+                    if a > *tick_peak { *tick_peak = a; }
+                    let kw_s = kw.process_sample(ch, s);
+                    frame_e += kw_s * kw_s;
+                }
+                sum_sq += frame_e * inv_ch;
+            }
+        }
+        SampleFmt::Pcm24Packed => {
+            let need = ch_cnt * 3;
+            for frame in raw.chunks_exact(frame_bytes) {
+                if frame.len() < need {
+                    break;
+                }
+                let mut frame_e = 0.0f64;
+                for (ch, sbytes) in frame[..need].chunks_exact(3).enumerate() {
+                    let raw_i = ((sbytes[0] as i32) << 8)
+                        | ((sbytes[1] as i32) << 16)
+                        | ((sbytes[2] as i32) << 24);
+                    let s_raw = (raw_i >> 8) as f32 / 8_388_608.0;
+                    let s = decode_soft_sample(s_raw, inv_f);
+                    let a = s.abs().min(1.0);
+                    if a > *tick_peak { *tick_peak = a; }
+                    let kw_s = kw.process_sample(ch, s);
+                    frame_e += kw_s * kw_s;
+                }
+                sum_sq += frame_e * inv_ch;
+            }
+        }
+        SampleFmt::Pcm24In32 => {
+            let need = ch_cnt * 4;
+            for frame in raw.chunks_exact(frame_bytes) {
+                if frame.len() < need {
+                    break;
+                }
+                let mut frame_e = 0.0f64;
+                for (ch, sbytes) in frame[..need].chunks_exact(4).enumerate() {
+                    let v = i32::from_le_bytes([sbytes[0], sbytes[1], sbytes[2], sbytes[3]]) >> 8;
+                    let s_raw = v as f32 / 8_388_608.0;
+                    let s = decode_soft_sample(s_raw, inv_f);
+                    let a = s.abs().min(1.0);
+                    if a > *tick_peak { *tick_peak = a; }
+                    let kw_s = kw.process_sample(ch, s);
+                    frame_e += kw_s * kw_s;
+                }
+                sum_sq += frame_e * inv_ch;
+            }
+        }
+        SampleFmt::Pcm32 => {
+            let need = ch_cnt * 4;
+            for frame in raw.chunks_exact(frame_bytes) {
+                if frame.len() < need {
+                    break;
+                }
+                let mut frame_e = 0.0f64;
+                for (ch, sbytes) in frame[..need].chunks_exact(4).enumerate() {
+                    let v = i32::from_le_bytes([sbytes[0], sbytes[1], sbytes[2], sbytes[3]]);
+                    let s_raw = v as f32 / 2_147_483_648.0;
+                    let s = decode_soft_sample(s_raw, inv_f);
+                    let a = s.abs().min(1.0);
+                    if a > *tick_peak { *tick_peak = a; }
+                    let kw_s = kw.process_sample(ch, s);
+                    frame_e += kw_s * kw_s;
+                }
+                sum_sq += frame_e * inv_ch;
+            }
+        }
+    }
+    sum_sq
 }
 
 impl LoopbackMeter {
@@ -804,6 +1012,8 @@ impl LoopbackMeter {
         let state = Arc::new(AtomicU32::new(LOOPBACK_STARTING));
         let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let stop_event = EventHandle::new(true).map(Arc::new);
+        let stop_ev_t = stop_event.clone();
 
         let stop_t = Arc::clone(&stop);
         let exited_t = Arc::clone(&exited);
@@ -814,13 +1024,15 @@ impl LoopbackMeter {
         let thread = thread::spawn(move || {
             let hr_com = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
             let should_uninit = hr_com >= 0;
-            let setup = unsafe { Self::init_loopback_client(&device_id) };
-            let (client, capture, channels, sample_rate, sample_fmt, frame_bytes, latency_ms) = match setup {
+            let sample_ev = EventHandle::new(false);
+            let sample_raw = sample_ev.as_ref().map(|e| e.raw()).unwrap_or(ptr::null_mut());
+            let setup = unsafe { Self::init_loopback_client(&device_id, sample_raw) };
+            let (client, capture, channels, sample_rate, sample_fmt, frame_bytes, latency_ms, use_event) = match setup {
                 Ok(v) => {
                     if stop_t.load(Ordering::Acquire)
                         || LOOPBACK_GENERATION.load(Ordering::Acquire) != my_gen
                     {
-                        let (client, capture, _, _, _, _, _) = v;
+                        let (client, capture, _, _, _, _, _, _) = v;
                         unsafe {
                             type FnStop = unsafe extern "system" fn(*mut c_void) -> i32;
                             let stop_fn: FnStop = std::mem::transmute(client.vtbl(11));
@@ -828,6 +1040,7 @@ impl LoopbackMeter {
                         }
                         drop(capture);
                         drop(client);
+                        drop(sample_ev);
                         if should_uninit {
                             unsafe { CoUninitialize() };
                         }
@@ -840,6 +1053,7 @@ impl LoopbackMeter {
                 Err(e) => {
                     crate::config::append_log(&format!("[WARN] LoopbackMeter init failed 0x{e:08X}"));
                     state_t.store(LOOPBACK_FAILED, Ordering::Release);
+                    drop(sample_ev);
                     if should_uninit {
                         unsafe { CoUninitialize() };
                     }
@@ -854,8 +1068,9 @@ impl LoopbackMeter {
             let mut silent_ticks: u32 = 0;
             let mut consecutive_errs: u32 = 0;
             // Adapt factor lookup delay from WASAPI GetStreamLatency + GetDevicePeriod (handles BT A2DP).
-            let mut factor_hist: VecDeque<(Instant, f32)> = VecDeque::with_capacity(64);
+            let mut factor_hist: VecDeque<(Instant, f32)> = VecDeque::with_capacity(MAX_FACTOR_HIST);
             let latency = Duration::from_millis(latency_ms);
+            let stop_h = stop_ev_t.as_ref().map(|e| e.raw()).unwrap_or(ptr::null_mut());
 
             while !stop_t.load(Ordering::Acquire)
                 && LOOPBACK_GENERATION.load(Ordering::Acquire) == my_gen
@@ -863,9 +1078,13 @@ impl LoopbackMeter {
                 let now = Instant::now();
                 let latest_f = f32::from_bits(applied_factor_bits.load(Ordering::Acquire))
                     .clamp(crate::agc::MIN_ATTEN_FACTOR, 1.0);
-                factor_hist.push_back((now, latest_f));
+                if should_record_factor(&factor_hist, now, latest_f) {
+                    if factor_hist.len() >= MAX_FACTOR_HIST {
+                        factor_hist.pop_front();
+                    }
+                    factor_hist.push_back((now, latest_f));
+                }
                 let cur_f = select_delayed_factor(&mut factor_hist, now, latency, latest_f);
-                // Match SessionLeveler/AgcState MIN_ATTEN_FACTOR (0.01 / +40 dB); samples use soft-knee above +/-1.0 and peak is clamped to 1.0.
                 let inv_f = 1.0 / cur_f.max(crate::agc::MIN_ATTEN_FACTOR);
                 let mut got_frames = false;
                 let mut tick_peak = 0.0f32;
@@ -937,67 +1156,15 @@ impl LoopbackMeter {
                             let ch_cnt = (channels as usize).max(1);
                             let total_bytes = (frames_read as usize).saturating_mul(frame_bytes);
                             let raw = unsafe { std::slice::from_raw_parts(data_ptr, total_bytes) };
-                            let mut sum_sq = 0.0f64;
-                            for fr in 0..(frames_read as usize) {
-                                let base = fr * frame_bytes;
-                                let mut frame_e = 0.0f64;
-                                for ch in 0..ch_cnt {
-                                    let s_raw = match sample_fmt {
-                                        SampleFmt::Float32 => {
-                                            let off = base + ch * 4;
-                                            if off + 4 <= raw.len() {
-                                                f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-                                            } else {
-                                                0.0
-                                            }
-                                        }
-                                        SampleFmt::Pcm16 => {
-                                            let off = base + ch * 2;
-                                            if off + 2 <= raw.len() {
-                                                i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 / 32768.0
-                                            } else {
-                                                0.0
-                                            }
-                                        }
-                                        SampleFmt::Pcm24In32 => {
-                                            let off = base + ch * 4;
-                                            if off + 4 <= raw.len() {
-                                                let v = i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) >> 8;
-                                                v as f32 / 8_388_608.0
-                                            } else {
-                                                0.0
-                                            }
-                                        }
-                                        SampleFmt::Pcm32 => {
-                                            let off = base + ch * 4;
-                                            if off + 4 <= raw.len() {
-                                                i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f32 / 2_147_483_648.0
-                                            } else {
-                                                0.0
-                                            }
-                                        }
-                                    };
-                                    // Compensate each captured sample to true pre-attenuation amplitude BEFORE K-weighting & windowing.
-                                    // Soft-knee above +/-1.0 avoids harsh square-wave clipping harmonics on deep attenuation.
-                                    let s = if s_raw.is_finite() && s_raw.abs() >= 3e-6 {
-                                        let x = s_raw * inv_f;
-                                        if x.abs() <= 1.0 {
-                                            x
-                                        } else {
-                                            x.signum() * (1.0 + (x.abs() - 1.0).tanh() * 0.5)
-                                        }
-                                    } else {
-                                        0.0
-                                    };
-                                    let a = s.abs().min(1.0);
-                                    if a > tick_peak {
-                                        tick_peak = a;
-                                    }
-                                    let kw_s = kw.process_sample(ch, s);
-                                    frame_e += kw_s * kw_s;
-                                }
-                                sum_sq += frame_e / (ch_cnt as f64);
-                            }
+                            let sum_sq = process_loopback_raw(
+                                raw,
+                                frame_bytes,
+                                ch_cnt,
+                                sample_fmt,
+                                inv_f,
+                                &mut kw,
+                                &mut tick_peak,
+                            );
                             win.push_block(sum_sq, frames_read);
                         }
                     }
@@ -1028,7 +1195,22 @@ impl LoopbackMeter {
                     }
                 }
                 rms_t.store(win.rms_linear().to_bits(), Ordering::Release);
-                thread::sleep(Duration::from_millis(10));
+
+                if use_event && !sample_raw.is_null() && !stop_h.is_null() {
+                    let handles = [stop_h, sample_raw];
+                    let wres = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 20) };
+                    if wres == 0 {
+                        break;
+                    }
+                } else if !stop_h.is_null() {
+                    let handles = [stop_h];
+                    let wres = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, 10) };
+                    if wres == 0 {
+                        break;
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
 
             unsafe {
@@ -1038,6 +1220,8 @@ impl LoopbackMeter {
             }
             drop(capture);
             drop(client);
+            drop(sample_ev);
+            drop(stop_ev_t);
             if should_uninit {
                 unsafe { CoUninitialize() };
             }
@@ -1046,6 +1230,8 @@ impl LoopbackMeter {
 
         Self {
             stop,
+            stopped_once: false,
+            stop_event,
             exited,
             state,
             rms_bits,
@@ -1056,7 +1242,8 @@ impl LoopbackMeter {
 
     unsafe fn init_loopback_client(
         device_id: &str,
-    ) -> Result<(ComPtr, ComPtr, u16, u32, SampleFmt, usize, u64), i32> {
+        sample_ev: *mut c_void,
+    ) -> Result<(ComPtr, ComPtr, u16, u32, SampleFmt, usize, u64, bool), i32> {
         let en = create_enumerator()?;
         let dev = if !device_id.is_empty() {
             get_endpoint_by_id(&en, device_id)?
@@ -1076,7 +1263,7 @@ impl LoopbackMeter {
         if hr_a < 0 {
             return Err(hr_a);
         }
-        let client = ComPtr::from_raw(cli_raw).ok_or(-1)?;
+        let mut client = ComPtr::from_raw(cli_raw).ok_or(-1)?;
 
         type FnGetFmt = unsafe extern "system" fn(*mut c_void, *mut *mut WaveFormatEx) -> i32;
         let gfmt: FnGetFmt = std::mem::transmute(client.vtbl(8));
@@ -1093,11 +1280,17 @@ impl LoopbackMeter {
         let bits = wfx.w_bits_per_sample;
         let block_align = wfx.n_block_align as usize;
         let cb_size = wfx.cb_size;
+        if channels == 0 || sample_rate == 0 {
+            CoTaskMemFree(fmt_ptr as *mut c_void);
+            return Err(-2);
+        }
 
         let sample_fmt = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
             SampleFmt::Float32
         } else if tag == WAVE_FORMAT_PCM && bits == 16 {
             SampleFmt::Pcm16
+        } else if tag == WAVE_FORMAT_PCM && bits == 24 {
+            SampleFmt::Pcm24Packed
         } else if tag == WAVE_FORMAT_PCM && bits == 32 {
             SampleFmt::Pcm32
         } else if tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
@@ -1107,6 +1300,8 @@ impl LoopbackMeter {
                 SampleFmt::Float32
             } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
                 SampleFmt::Pcm16
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+                SampleFmt::Pcm24Packed
             } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 && ext.samples == 24 {
                 SampleFmt::Pcm24In32
             } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
@@ -1129,16 +1324,64 @@ impl LoopbackMeter {
             *const WaveFormatEx,
             *const Guid,
         ) -> i32;
+        type FnSetEvent = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
         let init_fn: FnInit = std::mem::transmute(client.vtbl(3));
-        let hr_i = init_fn(
-            client.0,
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            500_000, // 50 ms buffer in 100 ns units
-            0,
-            fmt_ptr,
-            ptr::null(),
-        );
+        let mut use_event = false;
+        let hr_i = if !sample_ev.is_null() {
+            let hr_ev = init_fn(
+                client.0,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                500_000,
+                0,
+                fmt_ptr,
+                ptr::null(),
+            );
+            if hr_ev >= 0 {
+                let set_ev: FnSetEvent = std::mem::transmute(client.vtbl(13));
+                let hr_set = set_ev(client.0, sample_ev);
+                if hr_set < 0 {
+                    CoTaskMemFree(fmt_ptr as *mut c_void);
+                    return Err(hr_set);
+                }
+                use_event = true;
+                hr_ev
+            } else {
+                // Activate a fresh IAudioClient before retrying without EVENTCALLBACK (strict single-Initialize COM contract).
+                drop(client);
+                let mut cli_fb_raw: *mut c_void = ptr::null_mut();
+                let hr_fb_act = act(dev.0, &IID_I_AUDIO_CLIENT, CLSCTX_ALL, ptr::null_mut(), &mut cli_fb_raw);
+                if hr_fb_act < 0 {
+                    CoTaskMemFree(fmt_ptr as *mut c_void);
+                    return Err(hr_fb_act);
+                }
+                let Some(fb_client) = ComPtr::from_raw(cli_fb_raw) else {
+                    CoTaskMemFree(fmt_ptr as *mut c_void);
+                    return Err(-1);
+                };
+                client = fb_client;
+                let init_fb: FnInit = std::mem::transmute(client.vtbl(3));
+                init_fb(
+                    client.0,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    500_000,
+                    0,
+                    fmt_ptr,
+                    ptr::null(),
+                )
+            }
+        } else {
+            init_fn(
+                client.0,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                500_000,
+                0,
+                fmt_ptr,
+                ptr::null(),
+            )
+        };
         CoTaskMemFree(fmt_ptr as *mut c_void);
         if hr_i < 0 {
             return Err(hr_i);
@@ -1179,8 +1422,13 @@ impl LoopbackMeter {
         if hr_st < 0 {
             return Err(hr_st);
         }
-        let frame_bytes = block_align.max((channels as usize) * if bits == 16 { 2 } else { 4 });
-        Ok((client, capture, channels, sample_rate, sample_fmt, frame_bytes, latency_ms))
+        let bps = match sample_fmt {
+            SampleFmt::Pcm16 => 2,
+            SampleFmt::Pcm24Packed => 3,
+            _ => 4,
+        };
+        let frame_bytes = block_align.max((channels as usize) * bps);
+        Ok((client, capture, channels, sample_rate, sample_fmt, frame_bytes, latency_ms, use_event))
     }
 
     pub fn read_rms_peak(&self) -> (f32, f32) {
@@ -1202,24 +1450,41 @@ impl LoopbackMeter {
         self.state.load(Ordering::Acquire) == LOOPBACK_INVALIDATED
     }
 
-    /// Non-blocking shutdown for UI thread: waits at most 50 ms, then detaches safely.
-    pub fn stop_nonblocking(&mut self) {
+    fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        for _ in 0..5 {
+        if let Some(ref ev) = self.stop_event {
+            unsafe { let _ = SetEvent(ev.raw()); }
+        }
+    }
+
+    /// Non-blocking shutdown for UI thread: signals stop event immediately, waits briefly for clean exit.
+    pub fn stop_nonblocking(&mut self) {
+        if self.stopped_once {
+            return;
+        }
+        self.stopped_once = true;
+        self.signal_stop();
+        if self.exited.load(Ordering::Acquire) {
+            if let Some(th) = self.thread.take() {
+                let _ = th.join();
+            }
+            return;
+        }
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(5));
             if self.exited.load(Ordering::Acquire) {
                 if let Some(th) = self.thread.take() {
                     let _ = th.join();
                 }
                 return;
             }
-            thread::sleep(Duration::from_millis(10));
         }
         let _ = self.thread.take();
     }
 
-    #[cfg(test)]
     pub fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stopped_once = true;
+        self.signal_stop();
         if let Some(th) = self.thread.take() {
             let _ = th.join();
         }
@@ -1229,6 +1494,8 @@ impl LoopbackMeter {
 impl Drop for LoopbackMeter {
     fn drop(&mut self) {
         self.stop_nonblocking();
+        // Arc<EventHandle> keeps the handle valid if the detached worker is still inside WaitForMultipleObjects.
+        self.stop_event = None;
     }
 }
 
@@ -1273,6 +1540,21 @@ pub struct SessionLeveler {
     pub applied_factor: f32,
 }
 
+pub(crate) fn resolve_refresh_session_base(
+    matched_prev: Option<f32>,
+    actual_opt: Option<f32>,
+    cur_factor: f32,
+) -> Option<(f32, bool)> {
+    match (matched_prev, actual_opt) {
+        (Some(prev_base), Some(actual)) => {
+            Some((detect_external_base_edit(prev_base, actual, cur_factor), false))
+        }
+        (Some(prev_base), None) => Some((prev_base, false)),
+        (None, Some(actual)) => Some((actual, cur_factor < 0.995)),
+        (None, None) => None,
+    }
+}
+
 impl SessionLeveler {
     pub fn open(device_id: &str, cfg: &AppConfig) -> Result<Self, i32> {
         let mut me = Self {
@@ -1296,9 +1578,36 @@ impl SessionLeveler {
                     get_default_endpoint(en)?
                 }
             };
-            enumerate_session_handles(&dev, &mut |key, inst_id, is_sys, _, pid, exe, sav| {
-                if let Ok(dup) = unsafe { sav.query_interface(&IID_I_SIMPLE_AUDIO_VOLUME) } {
-                    let actual = unsafe { sav_get_vol_scalar(&dup).unwrap_or(1.0) };
+            enumerate_session_handles(&dev, true, &mut |key, inst_id, is_sys, _, pid, exe, sav| {
+                let dup = unsafe { sav.clone_ref() };
+                {
+                    let actual_opt = unsafe { sav_get_vol_scalar(&dup).ok() };
+                    let next_idx = next_entries.get(key).map_or(0, |e| e.handles.len());
+                    let matched_prev = self.entries.get(key).and_then(|old_entry| {
+                        if !inst_id.is_empty() {
+                            old_entry
+                                .handles
+                                .iter()
+                                .find(|(oid, _, _)| oid == inst_id)
+                                .map(|(_, _, b)| *b)
+                        } else {
+                            old_entry.handles.get(next_idx).map(|(_, _, b)| *b)
+                        }
+                    });
+                    let Some((base, needs_init_atten)) =
+                        resolve_refresh_session_base(matched_prev, actual_opt, cur_factor)
+                    else {
+                        return;
+                    };
+                    if needs_init_atten {
+                        let target = (base * cur_factor).clamp(0.0, 1.0);
+                        if let Err(e) = unsafe { preserve_and_set_sav_scalar(&dup, target, cfg.prevent_balance_reset) } {
+                            crate::config::append_log(&format!(
+                                "[WARN] leveler init atten failed key={key}: 0x{e:08X}"
+                            ));
+                            return;
+                        }
+                    }
                     let entry = next_entries.entry(key.to_string()).or_insert_with(|| SessionEntry {
                         handles: Vec::new(),
                         user_vol: 0.0,
@@ -1310,32 +1619,6 @@ impl SessionLeveler {
                     if !entry.pids.contains(&pid) {
                         entry.pids.push(pid);
                     }
-                    let matched_prev = self.entries.get(key).and_then(|old_entry| {
-                        if !inst_id.is_empty() {
-                            old_entry
-                                .handles
-                                .iter()
-                                .find(|(oid, _, _)| oid == inst_id)
-                                .map(|(_, _, b)| *b)
-                        } else {
-                            let idx = entry.handles.len();
-                            old_entry.handles.get(idx).map(|(_, _, b)| *b)
-                        }
-                    });
-                    let base = if let Some(prev_base) = matched_prev {
-                        detect_external_base_edit(prev_base, actual, cur_factor)
-                    } else {
-                        if cur_factor < 0.995 {
-                            let target = (actual * cur_factor).clamp(0.0, 1.0);
-                            if let Err(e) = unsafe { preserve_and_set_sav_scalar(&dup, target, cfg.prevent_balance_reset) } {
-                                crate::config::append_log(&format!(
-                                    "[WARN] leveler init atten failed key={key}: 0x{e:08X}"
-                                ));
-                                return;
-                            }
-                        }
-                        actual
-                    };
                     if base > entry.user_vol {
                         entry.user_vol = base;
                     }
@@ -1514,9 +1797,20 @@ impl SessionLeveler {
     }
 
     pub fn restore_all(&mut self, prevent_balance_reset: bool) {
-        for entry in self.entries.values() {
-            for (_, sav, base) in &entry.handles {
-                let _ = unsafe { preserve_and_set_sav_scalar(sav, *base, prevent_balance_reset) };
+        let pf = self.applied_factor.clamp(crate::agc::MIN_ATTEN_FACTOR, 1.0);
+        if pf >= 0.9999 {
+            self.applied_factor = 1.0;
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            for (_, sav, base) in &mut entry.handles {
+                let target = if let Ok(actual) = unsafe { sav_get_vol_scalar(sav) } {
+                    *base = detect_external_base_edit(*base, actual, pf);
+                    *base
+                } else {
+                    *base
+                };
+                let _ = unsafe { preserve_and_set_sav_scalar(sav, target, prevent_balance_reset) };
             }
         }
         self.applied_factor = 1.0;
@@ -1639,7 +1933,8 @@ pub fn apply_channel_balance_preserve(channels: &[f32], target_scalar: f32) -> V
 
 unsafe fn preserve_and_set_sav_scalar(sav: &ComPtr, scalar_0_1: f32, preserve_balance: bool) -> Result<(), i32> {
     let target = scalar_0_1.clamp(0.0, 1.0);
-    let mut restore_levels: Option<(ComPtr, Vec<f32>)> = None;
+    let mut stack_levels = [1.0f32; 16];
+    let mut restore_cav: Option<(ComPtr, usize)> = None;
     if preserve_balance {
         if let Ok(cav) = sav.query_interface(&IID_I_CHANNEL_AUDIO_VOLUME) {
             type FnGetCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
@@ -1648,20 +1943,21 @@ unsafe fn preserve_and_set_sav_scalar(sav: &ComPtr, scalar_0_1: f32, preserve_ba
             let mut n = 0u32;
             if gc(cav.0, &mut n) >= 0 && n > 1 && n <= 16 {
                 let gch: FnGetChan = std::mem::transmute(cav.vtbl(5));
-                let mut levels = vec![1.0f32; n as usize];
+                let cnt = n as usize;
                 let mut ok = true;
-                for i in 0..n {
-                    if gch(cav.0, i, &mut levels[i as usize]) < 0 {
+                for i in 0..cnt {
+                    if gch(cav.0, i as u32, &mut stack_levels[i]) < 0 {
                         ok = false;
                         break;
                     }
                 }
                 if ok {
-                    let min_l = levels.iter().copied().fold(f32::MAX, f32::min);
-                    let max_l = levels.iter().copied().fold(0.0f32, f32::max);
+                    let slice = &stack_levels[..cnt];
+                    let min_l = slice.iter().copied().fold(f32::MAX, f32::min);
+                    let max_l = slice.iter().copied().fold(0.0f32, f32::max);
                     // Only restore exact captured per-channel levels when an intentional imbalance exists.
                     if (max_l - min_l) > 0.02 {
-                        restore_levels = Some((cav, levels));
+                        restore_cav = Some((cav, cnt));
                     }
                 }
             }
@@ -1669,10 +1965,10 @@ unsafe fn preserve_and_set_sav_scalar(sav: &ComPtr, scalar_0_1: f32, preserve_ba
     }
     // Apply master session scalar FIRST; do not mutate channels if SetMasterVolume fails.
     sav_set_vol_raw(sav, target)?;
-    if let Some((cav, levels)) = restore_levels {
+    if let Some((cav, cnt)) = restore_cav {
         type FnSetAll = unsafe extern "system" fn(*mut c_void, u32, *const f32, *const Guid) -> i32;
         let sa: FnSetAll = std::mem::transmute(cav.vtbl(6));
-        let _ = sa(cav.0, levels.len() as u32, levels.as_ptr(), &OUR_EVENT_CONTEXT);
+        let _ = sa(cav.0, cnt as u32, stack_levels.as_ptr(), &OUR_EVENT_CONTEXT);
     }
     Ok(())
 }
@@ -1785,10 +2081,11 @@ impl DragCache {
             };
             if let Ok(dev) = dev_res {
                 master_ep = unsafe { activate_endpoint_volume(&dev).ok() };
-                let _ = enumerate_session_handles(&dev, &mut |key, _, _, _, _, _, sav| {
-                    if let Ok(dup) = unsafe { sav.query_interface(&IID_I_SIMPLE_AUDIO_VOLUME) } {
-                        session_savs.entry(key.to_string()).or_default().push(dup);
-                    }
+                let _ = enumerate_session_handles(&dev, false, &mut |key, _, _, _, _, _, sav| {
+                    session_savs
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(unsafe { sav.clone_ref() });
                 });
             }
             Ok(())
@@ -1841,12 +2138,16 @@ impl DragCache {
     }
 }
 
-fn list_devices_by_flow(flow: i32) -> Result<Vec<AudioDevice>, i32> {
+fn list_devices_by_flow(flow: i32, light: bool) -> Result<Vec<AudioDevice>, i32> {
     with_enumerator(|en| {
-        let def_id = unsafe {
-            get_default_endpoint_for_flow(en, flow, 0)
-                .and_then(|d| device_id(&d))
-                .unwrap_or_default()
+        let def_id = if light {
+            String::new()
+        } else {
+            unsafe {
+                get_default_endpoint_for_flow(en, flow, 0)
+                    .and_then(|d| device_id(&d))
+                    .unwrap_or_default()
+            }
         };
         type FnEnum = unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32;
         type FnCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
@@ -1879,6 +2180,19 @@ fn list_devices_by_flow(flow: i32) -> Result<Vec<AudioDevice>, i32> {
                 };
                 let Ok(id) = device_id(&dev) else { continue };
                 let (name, icon_path, form_factor) = device_properties(&dev);
+                if light {
+                    out.push(AudioDevice {
+                        is_default: false,
+                        id,
+                        name,
+                        volume: 0,
+                        muted: false,
+                        glyph: 0xE720,
+                        icon_path: String::new(),
+                        form_factor: 0,
+                    });
+                    continue;
+                }
                 let glyph = if flow == E_CAPTURE {
                     0xE720
                 } else {
@@ -1904,11 +2218,23 @@ fn list_devices_by_flow(flow: i32) -> Result<Vec<AudioDevice>, i32> {
 }
 
 pub fn list_playback_devices() -> Result<Vec<AudioDevice>, i32> {
-    list_devices_by_flow(E_RENDER)
+    list_devices_by_flow(E_RENDER, false)
 }
 
 pub fn list_capture_devices() -> Result<Vec<AudioDevice>, i32> {
-    list_devices_by_flow(E_CAPTURE)
+    list_devices_by_flow(E_CAPTURE, false)
+}
+
+pub fn list_capture_devices_light() -> Result<Vec<AudioDevice>, i32> {
+    list_devices_by_flow(E_CAPTURE, true)
+}
+
+pub fn get_default_playback_device_id() -> Option<String> {
+    with_enumerator(|en| {
+        let dev = unsafe { get_default_endpoint(en)? };
+        unsafe { device_id(&dev) }
+    })
+    .ok()
 }
 
 pub fn get_default_capture_device_id(role: i32) -> Option<String> {
@@ -1940,6 +2266,7 @@ pub(crate) fn plan_linked_mic_switch(
     links: &[DeviceMicLink],
     active_caps: &[AudioDevice],
     cur_console_mic: Option<&str>,
+    cur_multimedia_mic: Option<&str>,
     cur_comm_mic: Option<&str>,
 ) -> MicSwitchPlan {
     let oid = output_id.trim();
@@ -1963,10 +2290,13 @@ pub(crate) fn plan_linked_mic_switch(
     let already_console = cur_console_mic
         .map(|c| c.eq_ignore_ascii_case(&cap.id))
         .unwrap_or(false);
+    let already_multimedia = cur_multimedia_mic
+        .map(|c| c.eq_ignore_ascii_case(&cap.id))
+        .unwrap_or(false);
     let already_comm = cur_comm_mic
         .map(|c| c.eq_ignore_ascii_case(&cap.id))
         .unwrap_or(false);
-    if already_console && already_comm {
+    if already_console && already_multimedia && already_comm {
         MicSwitchPlan::AlreadyDefault(cap.name.clone())
     } else {
         MicSwitchPlan::Switch {
@@ -1984,14 +2314,16 @@ pub fn sync_linked_mic(output_id: &str, links: &[DeviceMicLink]) -> MicSyncResul
     {
         return MicSyncResult::NotLinked;
     }
-    let active_caps = list_capture_devices().unwrap_or_default();
+    let active_caps = list_capture_devices_light().unwrap_or_default();
     let cur_console = get_default_capture_device_id(0);
+    let cur_multimedia = get_default_capture_device_id(1);
     let cur_comm = get_default_capture_device_id(2);
     match plan_linked_mic_switch(
         oid,
         links,
         &active_caps,
         cur_console.as_deref(),
+        cur_multimedia.as_deref(),
         cur_comm.as_deref(),
     ) {
         MicSwitchPlan::NotLinked => MicSyncResult::NotLinked,
@@ -2169,42 +2501,50 @@ fn process_exe_path(pid: u32) -> Option<String> {
     }
     let now = unsafe { GetTickCount64() };
     if let Some((hit, ts)) = PID_EXE_CACHE.with(|c| c.borrow().get(&pid).cloned()) {
-        if now.saturating_sub(ts) < 5_000 {
-            return Some(hit);
+        let ttl = if hit.is_some() { 5_000 } else { 10_000 };
+        if now.saturating_sub(ts) < ttl {
+            return hit;
         }
     }
     let resolved = unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return None;
-        }
-        let mut stack_buf = [0u16; 512];
-        let mut sz = stack_buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, stack_buf.as_mut_ptr(), &mut sz);
-        let out = if ok != 0 && sz > 0 && sz < stack_buf.len() as u32 {
-            Some(String::from_utf16_lossy(&stack_buf[..sz as usize]))
+            None
         } else {
-            let mut heap_buf = vec![0u16; 2048];
-            let mut sz2 = heap_buf.len() as u32;
-            let ok2 = QueryFullProcessImageNameW(h, 0, heap_buf.as_mut_ptr(), &mut sz2);
-            if ok2 != 0 && sz2 > 0 {
-                Some(String::from_utf16_lossy(&heap_buf[..sz2 as usize]))
+            let mut stack_buf = [0u16; 512];
+            let mut sz = stack_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, stack_buf.as_mut_ptr(), &mut sz);
+            let out = if ok != 0 && sz > 0 && sz < stack_buf.len() as u32 {
+                Some(String::from_utf16_lossy(&stack_buf[..sz as usize]))
             } else {
-                None
-            }
-        };
-        CloseHandle(h);
-        out
+                let mut heap_buf = vec![0u16; 2048];
+                let mut sz2 = heap_buf.len() as u32;
+                let ok2 = QueryFullProcessImageNameW(h, 0, heap_buf.as_mut_ptr(), &mut sz2);
+                if ok2 != 0 && sz2 > 0 {
+                    Some(String::from_utf16_lossy(&heap_buf[..sz2 as usize]))
+                } else {
+                    None
+                }
+            };
+            CloseHandle(h);
+            out
+        }
     };
-    if let Some(ref p) = resolved {
-        PID_EXE_CACHE.with(|c| {
-            let mut m = c.borrow_mut();
+    PID_EXE_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= 128 {
+            m.retain(|_, (v, ts)| {
+                let ttl = if v.is_some() { 5_000 } else { 10_000 };
+                now.saturating_sub(*ts) < ttl
+            });
             if m.len() >= 128 {
-                m.clear();
+                if let Some(oldest_pid) = m.iter().min_by_key(|(_, (_, ts))| *ts).map(|(&k, _)| k) {
+                    m.remove(&oldest_pid);
+                }
             }
-            m.insert(pid, (p.clone(), now));
-        });
-    }
+        }
+        m.insert(pid, (resolved.clone(), now));
+    });
     resolved
 }
 
@@ -2232,7 +2572,7 @@ fn friendly_app_name(is_sys: bool, exe_path: &str, pid: u32, cfg: &AppConfig) ->
     format!("PID {pid}")
 }
 
-fn enumerate_session_handles<F>(dev: &ComPtr, cb: &mut F) -> Result<(), i32>
+fn enumerate_session_handles<F>(dev: &ComPtr, need_inst_id: bool, cb: &mut F) -> Result<(), i32>
 where
     F: FnMut(&str, &str, bool, i32, u32, &str, &ComPtr),
 {
@@ -2294,12 +2634,16 @@ where
                 continue;
             }
             // IAudioSessionControl2::GetSessionInstanceIdentifier is vtable index 13.
-            let mut inst_raw: *mut u16 = ptr::null_mut();
-            let gii: FnGetInstId = std::mem::transmute(sc2.vtbl(13));
-            let inst_id = if gii(sc2.0, &mut inst_raw) >= 0 && !inst_raw.is_null() {
-                let s = wide_ptr_to_string(inst_raw);
-                CoTaskMemFree(inst_raw as *mut c_void);
-                s
+            let inst_id = if need_inst_id {
+                let mut inst_raw: *mut u16 = ptr::null_mut();
+                let gii: FnGetInstId = std::mem::transmute(sc2.vtbl(13));
+                if gii(sc2.0, &mut inst_raw) >= 0 && !inst_raw.is_null() {
+                    let s = wide_ptr_to_string(inst_raw);
+                    CoTaskMemFree(inst_raw as *mut c_void);
+                    s
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             };
@@ -2337,7 +2681,7 @@ where
                 _ => get_default_endpoint(en)?,
             }
         };
-        enumerate_session_handles(&dev, &mut |key, _, is_sys, state, pid, exe, sav| {
+        enumerate_session_handles(&dev, false, &mut |key, _, is_sys, state, pid, exe, sav| {
             cb(key, is_sys, state, pid, exe, sav);
         })
     })
@@ -2446,7 +2790,7 @@ unsafe extern "system" fn mm_on_added_or_removed(this: *mut MMNotificationClient
 unsafe extern "system" fn mm_on_default_changed(this: *mut MMNotificationClientCom, flow: i32, role: i32, _id: *const u16) -> i32 {
     if flow == E_RENDER && role == 0 {
         let o = &*this;
-        post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEFAULT | AUDIO_EV_DEVICES);
+        post_coalesced(o.hwnd, o.msg_event, &o.pending_mask, &o.stopped, AUDIO_EV_DEFAULT);
     }
     0
 }
@@ -2848,6 +3192,7 @@ pub fn set_session_volume(dev_id_opt: Option<&str>, target_key: &str, vol_0_100:
     let clamped = crate::config::clamp_volume_with_limit(vol_0_100, cfg);
     let mut ok_count = 0usize;
     let mut first_err = None;
+    let mut others: Vec<ComPtr> = Vec::new();
     with_session_controls(dev_id_opt, |key, _, _, _, exe, sav| {
         if session_matches_target(key, exe, target_key) {
             if let Err(e) = unsafe { preserve_and_set_sav_vol(sav, clamped, cfg.prevent_balance_reset) } {
@@ -2857,6 +3202,8 @@ pub fn set_session_volume(dev_id_opt: Option<&str>, target_key: &str, vol_0_100:
             } else {
                 ok_count += 1;
             }
+        } else if cfg.sync_app_volume {
+            others.push(unsafe { sav.clone_ref() });
         }
     })?;
     eval_multi_handle_write_result(ok_count, first_err)?;
@@ -2866,11 +3213,9 @@ pub fn set_session_volume(dev_id_opt: Option<&str>, target_key: &str, vol_0_100:
         ));
     }
     if cfg.sync_app_volume {
-        with_session_controls(dev_id_opt, |key, _, _, _, exe, sav| {
-            if !session_matches_target(key, exe, target_key) {
-                let _ = unsafe { preserve_and_set_sav_vol(sav, clamped, cfg.prevent_balance_reset) };
-            }
-        })?;
+        for sav in &others {
+            let _ = unsafe { preserve_and_set_sav_vol(sav, clamped, cfg.prevent_balance_reset) };
+        }
     }
     Ok(())
 }
@@ -2891,10 +3236,15 @@ pub(crate) fn pick_authoritative_session_vol(candidates: &[(bool, u32)]) -> Opti
 
 pub fn step_session_volume(dev_id_opt: Option<&str>, target_key: &str, delta: i32, cfg: &AppConfig) -> Result<Option<(String, u32)>, i32> {
     let mut candidates: Vec<(bool, u32)> = Vec::new();
-    with_session_controls(dev_id_opt, |key, _, state, _, exe, sav| {
+    let mut matched: Vec<(ComPtr, bool, u32, String)> = Vec::new();
+    let mut others: Vec<ComPtr> = Vec::new();
+    with_session_controls(dev_id_opt, |key, is_sys, state, pid, exe, sav| {
         if session_matches_target(key, exe, target_key) {
             let (cur, _) = unsafe { sav_get_vol_mute(sav) };
             candidates.push((state == 1, cur));
+            matched.push((unsafe { sav.clone_ref() }, is_sys, pid, exe.to_string()));
+        } else if cfg.sync_app_volume {
+            others.push(unsafe { sav.clone_ref() });
         }
     })?;
     let Some(base_vol) = pick_authoritative_session_vol(&candidates) else {
@@ -2906,20 +3256,18 @@ pub fn step_session_volume(dev_id_opt: Option<&str>, target_key: &str, delta: i3
     let mut result: Option<(String, u32)> = None;
     let mut ok_count = 0usize;
     let mut first_err: Option<i32> = None;
-    with_session_controls(dev_id_opt, |key, is_sys, _, pid, exe, sav| {
-        if session_matches_target(key, exe, target_key) {
-            if let Err(e) = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) } {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            } else {
-                ok_count += 1;
-                if result.is_none() {
-                    result = Some((friendly_app_name(is_sys, exe, pid, cfg), next));
-                }
+    for (sav, is_sys, pid, exe) in &matched {
+        if let Err(e) = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) } {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        } else {
+            ok_count += 1;
+            if result.is_none() {
+                result = Some((friendly_app_name(*is_sys, exe, *pid, cfg), next));
             }
         }
-    })?;
+    }
     if ok_count == 0 {
         return match first_err {
             Some(e) => Err(e),
@@ -2932,11 +3280,9 @@ pub fn step_session_volume(dev_id_opt: Option<&str>, target_key: &str, delta: i3
         ));
     }
     if cfg.sync_app_volume {
-        with_session_controls(dev_id_opt, |key, _, _, _, exe, sav| {
-            if !session_matches_target(key, exe, target_key) {
-                let _ = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) };
-            }
-        })?;
+        for sav in &others {
+            let _ = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) };
+        }
     }
     Ok(result)
 }
@@ -2957,10 +3303,12 @@ pub(crate) fn pick_authoritative_session_mute(candidates: &[(bool, u32, bool)]) 
 
 pub fn toggle_session_mute(dev_id_opt: Option<&str>, target_key: &str) -> Result<bool, i32> {
     let mut candidates: Vec<(bool, u32, bool)> = Vec::new();
+    let mut matched: Vec<ComPtr> = Vec::new();
     with_session_controls(dev_id_opt, |key, _, state, _, exe, sav| {
         if session_matches_target(key, exe, target_key) {
             let (vol, muted) = unsafe { sav_get_vol_mute(sav) };
             candidates.push((state == 1, vol, muted));
+            matched.push(unsafe { sav.clone_ref() });
         }
     })?;
     let Some(cur_muted) = pick_authoritative_session_mute(&candidates) else {
@@ -2969,17 +3317,15 @@ pub fn toggle_session_mute(dev_id_opt: Option<&str>, target_key: &str) -> Result
     let next = !cur_muted;
     let mut ok_count = 0usize;
     let mut first_err = None;
-    with_session_controls(dev_id_opt, |key, _, _, _, exe, sav| {
-        if session_matches_target(key, exe, target_key) {
-            if let Err(e) = unsafe { sav_set_mute(sav, next) } {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            } else {
-                ok_count += 1;
+    for sav in &matched {
+        if let Err(e) = unsafe { sav_set_mute(sav, next) } {
+            if first_err.is_none() {
+                first_err = Some(e);
             }
+        } else {
+            ok_count += 1;
         }
-    })?;
+    }
     eval_multi_handle_write_result(ok_count, first_err)?;
     if let Some(e) = first_err {
         crate::config::append_log(&format!(
@@ -3003,10 +3349,15 @@ pub fn step_foreground_volume(delta: i32, cfg: &AppConfig) -> Result<Option<(Str
         .map(|p| unicode_key(&p))
         .unwrap_or_else(|| format!("pid:{fg_pid}"));
     let mut candidates: Vec<(bool, u32)> = Vec::new();
-    with_session_controls(None, |key, is_sys, state, pid, _, sav| {
+    let mut matched: Vec<(ComPtr, bool, u32, String)> = Vec::new();
+    let mut others: Vec<ComPtr> = Vec::new();
+    with_session_controls(None, |key, is_sys, state, pid, exe, sav| {
         if key == fg_key || (!is_sys && pid == fg_pid) {
             let (cur, _) = unsafe { sav_get_vol_mute(sav) };
             candidates.push((state == 1, cur));
+            matched.push((unsafe { sav.clone_ref() }, is_sys, pid, exe.to_string()));
+        } else if cfg.sync_app_volume {
+            others.push(unsafe { sav.clone_ref() });
         }
     })?;
     let Some(base_vol) = pick_authoritative_session_vol(&candidates) else {
@@ -3018,20 +3369,18 @@ pub fn step_foreground_volume(delta: i32, cfg: &AppConfig) -> Result<Option<(Str
     let mut result: Option<(String, u32)> = None;
     let mut ok_count = 0usize;
     let mut first_err: Option<i32> = None;
-    with_session_controls(None, |key, is_sys, _, pid, exe, sav| {
-        if key == fg_key || (!is_sys && pid == fg_pid) {
-            if let Err(e) = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) } {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            } else {
-                ok_count += 1;
-                if result.is_none() {
-                    result = Some((friendly_app_name(is_sys, exe, pid, cfg), next));
-                }
+    for (sav, is_sys, pid, exe) in &matched {
+        if let Err(e) = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) } {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        } else {
+            ok_count += 1;
+            if result.is_none() {
+                result = Some((friendly_app_name(*is_sys, exe, *pid, cfg), next));
             }
         }
-    })?;
+    }
     if ok_count == 0 {
         return match first_err {
             Some(e) => Err(e),
@@ -3044,11 +3393,9 @@ pub fn step_foreground_volume(delta: i32, cfg: &AppConfig) -> Result<Option<(Str
         ));
     }
     if cfg.sync_app_volume {
-        with_session_controls(None, |key, is_sys, _, pid, _, sav| {
-            if !(key == fg_key || (!is_sys && pid == fg_pid)) {
-                let _ = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) };
-            }
-        })?;
+        for sav in &others {
+            let _ = unsafe { preserve_and_set_sav_vol(sav, next, cfg.prevent_balance_reset) };
+        }
     }
     Ok(result)
 }
@@ -3067,33 +3414,33 @@ pub fn toggle_foreground_mute(cfg: &AppConfig) -> Result<Option<(String, bool)>,
         .map(|p| unicode_key(&p))
         .unwrap_or_else(|| format!("pid:{fg_pid}"));
     let mut candidates: Vec<(bool, u32, bool)> = Vec::new();
-    with_session_controls(None, |key, is_sys, state, pid, _, sav| {
+    let mut matched: Vec<ComPtr> = Vec::new();
+    let mut app_name: Option<String> = None;
+    with_session_controls(None, |key, is_sys, state, pid, exe, sav| {
         if key == fg_key || (!is_sys && pid == fg_pid) {
             let (vol, muted) = unsafe { sav_get_vol_mute(sav) };
             candidates.push((state == 1, vol, muted));
+            matched.push(unsafe { sav.clone_ref() });
+            if app_name.is_none() {
+                app_name = Some(friendly_app_name(is_sys, exe, pid, cfg));
+            }
         }
     })?;
     let Some(cur_muted) = pick_authoritative_session_mute(&candidates) else {
         return Ok(None);
     };
     let next = !cur_muted;
-    let mut app_name: Option<String> = None;
     let mut ok_count = 0usize;
     let mut first_err: Option<i32> = None;
-    with_session_controls(None, |key, is_sys, _, pid, exe, sav| {
-        if key == fg_key || (!is_sys && pid == fg_pid) {
-            if let Err(e) = unsafe { sav_set_mute(sav, next) } {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            } else {
-                ok_count += 1;
+    for sav in &matched {
+        if let Err(e) = unsafe { sav_set_mute(sav, next) } {
+            if first_err.is_none() {
+                first_err = Some(e);
             }
-            if app_name.is_none() {
-                app_name = Some(friendly_app_name(is_sys, exe, pid, cfg));
-            }
+        } else {
+            ok_count += 1;
         }
-    })?;
+    }
     if ok_count == 0 {
         return match first_err {
             Some(e) => Err(e),
@@ -3486,23 +3833,106 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_linked_mic_switch("{out-other}", &links, &[cap.clone()], None, None),
+            plan_linked_mic_switch("{out-other}", &links, &[cap.clone()], None, None, None),
             MicSwitchPlan::NotLinked
         );
         assert_eq!(
-            plan_linked_mic_switch("{OUT-HS}", &links, &[cap.clone()], Some("{mic-other}"), Some("{mic-usb}")),
+            plan_linked_mic_switch("{OUT-HS}", &links, &[cap.clone()], Some("{mic-other}"), Some("{mic-usb}"), Some("{mic-usb}")),
             MicSwitchPlan::Switch {
                 mic_id: "{mic-usb}".to_string(),
                 mic_name: "USB Mic".to_string(),
             }
         );
         assert_eq!(
-            plan_linked_mic_switch("{out-hs}", &links, &[cap.clone()], Some("{MIC-USB}"), Some("{mic-usb}")),
+            plan_linked_mic_switch("{out-hs}", &links, &[cap.clone()], Some("{mic-usb}"), Some("{mic-other}"), Some("{mic-usb}")),
+            MicSwitchPlan::Switch {
+                mic_id: "{mic-usb}".to_string(),
+                mic_name: "USB Mic".to_string(),
+            }
+        );
+        assert_eq!(
+            plan_linked_mic_switch("{out-hs}", &links, &[cap.clone()], Some("{MIC-USB}"), Some("{mic-usb}"), Some("{mic-usb}")),
             MicSwitchPlan::AlreadyDefault("USB Mic".to_string())
         );
         assert_eq!(
-            plan_linked_mic_switch("{out-off}", &links, &[cap], None, None),
+            plan_linked_mic_switch("{out-off}", &links, &[cap], None, None, None),
             MicSwitchPlan::Offline("Old Mic".to_string())
         );
+    }
+
+    #[test]
+    fn process_loopback_raw_supports_pcm24_packed_and_fuzzes_all_formats() {
+        let mut kw = KWeightFilter::new(48_000);
+        // 2 channels, 24-bit packed: +0.5 (0x400000) and -0.5 (0xC00000) in LE 3-byte frames.
+        let mut pcm24 = Vec::new();
+        for _ in 0..8 {
+            pcm24.extend_from_slice(&[0x00, 0x00, 0x40, 0x00, 0x00, 0xC0]);
+        }
+        let mut peak = 0.0f32;
+        let sum_sq = process_loopback_raw(&pcm24, 6, 2, SampleFmt::Pcm24Packed, 1.0, &mut kw, &mut peak);
+        assert!(sum_sq.is_finite() && sum_sq > 0.0, "pcm24 sum_sq={sum_sq}");
+        assert!((peak - 0.5).abs() < 0.01, "pcm24 peak={peak}");
+
+        // Guard zero frame_bytes / ch_cnt.
+        assert_eq!(process_loopback_raw(&pcm24, 0, 2, SampleFmt::Float32, 1.0, &mut kw, &mut peak), 0.0);
+        assert_eq!(process_loopback_raw(&pcm24, 8, 0, SampleFmt::Float32, 1.0, &mut kw, &mut peak), 0.0);
+
+        // NaN / Inf Float32 must not poison energy or peak.
+        let mut bad_f32 = Vec::new();
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25] {
+            bad_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut p_bad = 0.0f32;
+        let e_bad = process_loopback_raw(&bad_f32, 8, 2, SampleFmt::Float32, 1.0, &mut kw, &mut p_bad);
+        assert!(e_bad.is_finite() && p_bad.is_finite() && p_bad <= 1.0);
+
+        // Random-seed fuzz over all 5 formats, odd/truncated lengths, and channel counts 1..=16.
+        let fmts = [
+            (SampleFmt::Float32, 4usize),
+            (SampleFmt::Pcm16, 2usize),
+            (SampleFmt::Pcm24Packed, 3usize),
+            (SampleFmt::Pcm24In32, 4usize),
+            (SampleFmt::Pcm32, 4usize),
+        ];
+        let mut seed: u64 = 0xDECA_FBAD_2027_0102;
+        for _ in 0..150 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (fmt, bps) = fmts[((seed >> 40) as usize) % fmts.len()];
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let ch = (((seed >> 40) as usize) % 16) + 1;
+            let frame_b = ch * bps;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = ((seed >> 32) as usize) % (frame_b * 5 + 7);
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 48) as u8;
+            }
+            let mut pk = 0.0f32;
+            let e = process_loopback_raw(&raw, frame_b, ch, fmt, 1.5, &mut kw, &mut pk);
+            assert!(e.is_finite() && e >= 0.0 && pk.is_finite() && pk >= 0.0);
+        }
+    }
+
+    #[test]
+    fn should_record_factor_throttles_unchanged_and_keeps_changes() {
+        let t0 = Instant::now();
+        let mut h = VecDeque::new();
+        assert!(should_record_factor(&h, t0, 1.0));
+        h.push_back((t0, 1.0));
+        assert!(!should_record_factor(&h, t0 + Duration::from_millis(2), 1.0));
+        assert!(should_record_factor(&h, t0 + Duration::from_millis(2), 0.8));
+        assert!(should_record_factor(&h, t0 + Duration::from_millis(5), 1.0));
+    }
+
+    #[test]
+    fn resolve_refresh_session_base_prevents_full_scale_spike_on_com_error() {
+        assert_eq!(resolve_refresh_session_base(Some(0.15), None, 0.5), Some((0.15, false)));
+        assert_eq!(resolve_refresh_session_base(None, None, 0.5), None);
+        assert_eq!(resolve_refresh_session_base(Some(0.20), Some(0.10), 0.5), Some((0.20, false)));
+        assert_eq!(resolve_refresh_session_base(Some(0.20), Some(0.30), 0.5), Some((0.60, false)));
+        assert_eq!(resolve_refresh_session_base(Some(0.20), Some(0.80), 0.5), Some((1.0, false)));
+        assert_eq!(resolve_refresh_session_base(None, Some(0.25), 0.5), Some((0.25, true)));
+        assert_eq!(resolve_refresh_session_base(None, Some(0.25), 1.0), Some((0.25, false)));
     }
 }

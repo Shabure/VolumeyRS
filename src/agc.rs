@@ -4,7 +4,7 @@ use crate::config::{
 };
 use std::collections::VecDeque;
 
-const MAX_KW_CHANNELS: usize = 8;
+const MAX_KW_CHANNELS: usize = 32;
 pub const MIN_ATTEN_FACTOR: f32 = 0.01;
 /// Physical attenuation ceiling matching `-20 * log10(MIN_ATTEN_FACTOR) = 40.0 dB`.
 pub const MAX_PHYSICAL_CUT_DB: f32 = 40.0;
@@ -29,7 +29,7 @@ impl KWeightBiquad {
     }
 }
 
-/// ITU-R BS.1770-4 K-weighting two-stage filter supporting up to 8 interleaved channels.
+/// ITU-R BS.1770-4 K-weighting two-stage filter supporting up to 32 interleaved channels.
 #[derive(Debug, Clone)]
 pub struct KWeightFilter {
     stage1: KWeightBiquad,
@@ -139,13 +139,19 @@ impl LufsWindow {
         if frames == 0 {
             return;
         }
-        let energy = if block_sum_sq.is_finite() && block_sum_sq > 0.0 {
-            block_sum_sq
+        let (energy, eff_frames) = if block_sum_sq.is_finite() && block_sum_sq > 0.0 {
+            if (frames as u64) > self.max_frames {
+                let eff = self.max_frames.min(u32::MAX as u64) as u32;
+                let scale = (eff as f64) / (frames as f64);
+                (block_sum_sq * scale, eff)
+            } else {
+                (block_sum_sq, frames)
+            }
         } else {
-            0.0
+            (0.0, frames.min(self.max_frames.min(u32::MAX as u64).max(1) as u32))
         };
-        self.ring.push_back((energy, frames));
-        self.total_frames = self.total_frames.saturating_add(frames as u64);
+        self.ring.push_back((energy, eff_frames));
+        self.total_frames = self.total_frames.saturating_add(eff_frames as u64);
         while self.total_frames > self.max_frames && self.ring.len() > 1 {
             if let Some((_, old_f)) = self.ring.front().copied() {
                 if self.total_frames - (old_f as u64) < self.max_frames / 2 {
@@ -755,5 +761,30 @@ mod tests {
             st.step_lufs_bounded(0.0, 0.0, 25.0, &params, 0.0, 0.0);
         }
         assert!(st.gain_db >= 0.0, "expected no negative cut without leveler, got {}", st.gain_db);
+    }
+
+    #[test]
+    fn kweight_channel_15_does_not_alias_channel_7() {
+        let mut kw_a = KWeightFilter::new(48_000);
+        let mut kw_b = KWeightFilter::new(48_000);
+        for _ in 0..64 {
+            let _ = kw_a.process_sample(15, 0.8);
+        }
+        let y_a = kw_a.process_sample(7, 0.0);
+        let y_b = kw_b.process_sample(7, 0.0);
+        assert_eq!(y_a, y_b, "channel 15 leaked state into channel 7");
+    }
+
+    #[test]
+    fn lufs_window_clamps_giant_anomalous_block() {
+        let mut win = LufsWindow::new(48_000, 300);
+        win.push_block(1_250_000.0, 5_000_000);
+        let rms = win.rms_linear();
+        assert!(rms.is_finite() && (rms - 0.5).abs() < 0.01, "unexpected rms {rms}");
+        // Following normal silent blocks must evict the clamped block cleanly within the window.
+        for _ in 0..35 {
+            win.push_block(0.0, 480);
+        }
+        assert!(win.rms_linear() < 0.01, "giant block lingered: {}", win.rms_linear());
     }
 }

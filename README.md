@@ -2,8 +2,8 @@
 
 Lightweight native Rust port and alternative to **Volumey** - a fast Windows volume mixer, per-app volume control, audio device switcher, global hotkey manager, and OSD overlay built on pure Win32 API, WASAPI, IPolicyConfig, and GDI+ with zero external Rust crates.
 
-- Single portable executable: `~806 KB` (`825,344` bytes, no installer)
-- Memory footprint: `~5-12 MB` RAM, `0 ms` idle CPU (event-driven WASAPI callbacks)
+- Single portable executable: `~763 KB` (`780,800` bytes, no installer)
+- Memory footprint: `~2-10 MB` RAM (`~2 MB` private commit, `~10 MB` working set, `5` threads), `0 ms` idle CPU (event-driven WASAPI callbacks)
 - Dependencies: built-in Windows system DLLs only (no .NET, no WPF, no extra runtime)
 - Config: portable `volumey_rs.ini` next to the `.exe` (auto-fallback to `%APPDATA%\VolumeyRS\`)
 
@@ -14,17 +14,17 @@ Lightweight native Rust port and alternative to **Volumey** - a fast Windows vol
 Get the latest single-file release (no installer required):
 
 - Latest release page: https://github.com/Shabure/VolumeyRS/releases/latest
-- Direct download (`v1.3.3`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.3/volumey-rs.exe
+- Direct download (`v1.3.4`): https://github.com/Shabure/VolumeyRS/releases/download/v1.3.4/volumey-rs.exe
 
-SHA-256 (`v1.3.3`): `f9136175f7754c8d6f288a3abf29c6d763a5296e06b8f79dd74d84ea9b45d956`
+SHA-256 (`v1.3.4`): `9b80da13e2941a9886bedd2e19d316331454c7c7c4e7f1f1ae661e75f9cc7da5`
 
 ## Comparison: Original Volumey vs volumey-rs
 
 | Feature | Original Volumey | volumey-rs |
 | --- | --- | --- |
 | Stack / runtime | C# / WPF / .NET | Pure Rust (Win32, WASAPI, GDI+) |
-| Distribution | Installer / multi-file app | Single portable `.exe` (`~806 KB`) |
-| RAM usage | Higher (.NET / WPF runtime) | `~5-12 MB` |
+| Distribution | Installer / multi-file app | Single portable `.exe` (`~763 KB`) |
+| RAM usage | Higher (.NET / WPF runtime) | `~2-10 MB` (`~2 MB` private, `5` threads) |
 | External dependencies | .NET runtime / NuGet packages | Zero external crates, Windows DLLs only |
 | Config storage | App settings | Portable `volumey_rs.ini` + `%APPDATA%` fallback |
 | Startup | Autostart minimized | Autostart with `--minimized` (also supports `-minimized`) |
@@ -39,6 +39,7 @@ SHA-256 (`v1.3.3`): `f9136175f7754c8d6f288a3abf29c6d763a5296e06b8f79dd74d84ea9b4
 - **Real & custom device icons**: native Windows endpoint icons from `mmres.dll` (`PKEY_DeviceClass_IconPath` / FormFactor) shown in both the mixer and tray (with red mute badge overlay), plus per-device preset or custom `.ico` file picker in Settings.
 - **Audio device switcher**: click any output device or cycle through selected playback devices (case-insensitive ID matching, strict ID lookup without substring hijacking) with a global hotkey and `^` / `v` reorder buttons in Settings.
 - **Per-device microphone auto-linking (`v1.3.3`)**: link a default microphone to any output device under Settings -> Devices & Limits ("Device profiles"), independent of the cycle list (with automatic migration of legacy 4-field `cycle_device_N` entries). Switches Console + Communications capture roles across all paths (mixer popup, tray menu, cycle/device hotkeys, CLI `--cycle-device`/`--set-device`, plus optional auto-sync on external Windows/Bluetooth output changes), skips redundant COM switches, handles offline mics cleanly with OSD feedback, refreshes connected mics live when opening the picker, and adds `--list-mics` CLI output.
+- **Footprint, performance & STA reentrancy hardening (`v1.3.4`)**: `panic = "abort"` release profile, `oxipng`-optimized tray/app `.ico` assets, GDI+ initialized with `suppress_background_thread=1` and `suppress_external_codecs=1` plus cached brushes/pens/paths and idle `BackBuffer` cleanup, pure-Rust mute badge compositing, event-driven `LoopbackMeter`, zero `static mut` globals (replaced with `thread_local! RefCell` + non-panicking `try_borrow_mut()` STA reentrancy shields and deferred Win32 queues), safe `SessionLeveler` COM-error fallback (`resolve_refresh_session_base`), `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, `MAX_INI_BYTES = 2 MB`, and `DT_NOPREFIX` / `&` escaping in UI and menus.
 - **Smart audio controls**: preserve channel balance, maximum volume limit (overshoot-guarded during AGC boost calibration), volume sync across apps/windows, mouse wheel scrolling on sliders.
 - **Global hotkeys**: open mixer, cycle output devices, toggle Auto-Leveler, master `+`/`-`/`Mute`, foreground app `+`/`-`/`Mute`, plus per-app and per-device hotkeys (activate, mute, volume `+`/`-`, backward-compatible with legacy 4-field `device_hotkey_N`).
 - **System tray integration**: clean tooltip (`Device Name: XX%`, localized empty-state when no devices), toggleable device icon in tray, middle-click and menu Mute consistently targeting the default playback device, dark/light tray icons, auto-recovery after Explorer restart (`TaskbarCreated`), quick links to Windows Sound Settings (`ms-settings:sound`) and Sound Control Panel (`mmsys.cpl,,0`).
@@ -63,8 +64,8 @@ Output binary: `target\release\volumey-rs.exe`.
 
 **volumey-rs** - легкий **Volumey на Rust**, нативный **микшер громкости Windows** и **переключатель аудиоустройств** без установщика, .NET и сторонних зависимостей. Позволяет регулировать **громкость каждого приложения**, выравнивать громкость по **LUFS через WASAPI loopback**, переключать вывод звука по **горячим клавишам**, отображать OSD-уведомления и работать прямо из системного трея.
 
-- Размер бинарника: около 806 KB (`825,344` байт, один файл `volumey-rs.exe`)
-- Потребление RAM/CPU: около 5-12 MB RAM, `0 мс` фонового CPU (event-driven WASAPI)
+- Размер бинарника: около 763 KB (`780,800` байт, один файл `volumey-rs.exe`)
+- Потребление RAM/CPU: около 2-10 MB RAM (`~2 MB` private commit, `~10 MB` working set, `5` потоков), `0 мс` фонового CPU (event-driven WASAPI)
 - Зависимости: только встроенные системные DLL Windows (чистый Rust, без внешних крейтов)
 
 ### Установка (для переноса на другой ПК)
@@ -90,6 +91,7 @@ Output binary: `target\release\volumey-rs.exe`.
 - Автопозиционирование микшера на мониторе курсора и у любого края панели задач (снизу, сверху, слева, справа), корректный Per-Monitor DPI.
 - Быстрое переключение устройств вывода по клику и через глобальный цикл устройств (регистронезависимый поиск строго по ID при непустом ID) с изменением порядка кнопками `^` / `v` в настройках.
 - Автопривязка микрофона к устройству вывода (`v1.3.3`): настраивается для каждого устройства вывода в секции "Профили устройств (иконка и микрофон)" независимо от списка цикла (с автомиграцией 4-польных записей `cycle_device_N`). Переключает роли Console и Communications на всех путях (попап микшера, меню трея, цикл и персональные хоткеи, CLI `--cycle-device`/`--set-device`, а также при внешней смене вывода в Windows/BT с отдельным тумблером), пропускает лишние COM-вызовы, мягко обрабатывает отключенные микрофоны с OSD-индикацией, обновляет список микрофонов на лету при открытии меню и добавляет флаг `--list-mics`.
+- Оптимизация ресурсов и защита от STA-реэнтерабельности (`v1.3.4`): `panic = "abort"`, сжатие 11 `.ico` через `oxipng`, GDI+ с `suppress_background_thread=1` и `suppress_external_codecs=1`, кэширование кистей/перьев/путей и освобождение `BackBuffer` в простое, pure-Rust наложение бейджа mute, event-driven `LoopbackMeter`, полный отказ от `static mut` (`thread_local! RefCell` + непаникующие щиты `try_borrow_mut()` и отложенные Win32-сообщения), безопасная обработка ошибок COM в `SessionLeveler` (без скачка к 100%), `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, лимит `MAX_INI_BYTES = 2 МБ`, `DT_NOPREFIX` и экранирование `&` в меню.
 - Сохранение баланса каналов, ограничение максимальной громкости (с защитой от кратковременного выброса при калибровке AGC boost), синхронизация громкости окон.
 - Глобальные горячие клавиши: цикл устройств, открыть микшер, автовыравнивание (дБ), громкость `+`/`-`/`Mute`, активное окно `+`/`-`/`Mute`, отдельные хоткеи для приложений и устройств (активация, Mute, громкость `+`/`-`; совместимо с прежним 4-полевым форматом `device_hotkey_N`).
 - В меню трея: "Параметры звука Windows" (`ms-settings:sound`) и "Звук (Панель управления)" (`mmsys.cpl,,0`). Средний клик по иконке трея и пункт Mute всегда управляют устройством по умолчанию.
