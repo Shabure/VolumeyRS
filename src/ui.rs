@@ -1125,6 +1125,46 @@ impl PopupEdit {
     }
 }
 
+fn reset_popup_cfg_field(cfg: &mut AppConfig, target: &EditTarget) -> bool {
+    let def = AppConfig::default();
+    match target {
+        EditTarget::AgcTargetDb => {
+            let ch = cfg.agc_target_db != def.agc_target_db;
+            cfg.agc_target_db = def.agc_target_db;
+            ch
+        }
+        EditTarget::AgcAttackMs => {
+            let ch = cfg.agc_attack_ms != def.agc_attack_ms;
+            cfg.agc_attack_ms = def.agc_attack_ms;
+            ch
+        }
+        EditTarget::AgcReleaseMs => {
+            let ch = cfg.agc_release_ms != def.agc_release_ms;
+            cfg.agc_release_ms = def.agc_release_ms;
+            ch
+        }
+        EditTarget::AgcMaxBoostDb => {
+            let ch = cfg.agc_max_boost_db != def.agc_max_boost_db;
+            cfg.agc_max_boost_db = def.agc_max_boost_db;
+            ch
+        }
+        EditTarget::MasterVol | EditTarget::SessionVol(_) => false,
+    }
+}
+
+fn reset_agc_preset_to_default(cfg: &mut AppConfig) -> bool {
+    let def = AppConfig::default();
+    let ch = cfg.agc_attack_ms != def.agc_attack_ms
+        || cfg.agc_release_ms != def.agc_release_ms
+        || cfg.agc_hold_ms != def.agc_hold_ms
+        || cfg.agc_return_ms != def.agc_return_ms;
+    cfg.agc_attack_ms = def.agc_attack_ms;
+    cfg.agc_release_ms = def.agc_release_ms;
+    cfg.agc_hold_ms = def.agc_hold_ms;
+    cfg.agc_return_ms = def.agc_return_ms;
+    ch
+}
+
 pub fn parse_signed_nonpos_db(raw: &str) -> Option<i32> {
     let t = raw.trim();
     if t.is_empty() || t == "-" {
@@ -4150,46 +4190,87 @@ impl AppState {
         let Some(ed) = self.active_edit.take() else {
             return;
         };
+        let is_empty = ed.text.trim().is_empty();
         match ed.target {
             EditTarget::MasterVol => {
-                if let Some(raw_v) = parse_bounded_u32(&ed.text, 0, 100) {
-                    let dev_snap = self.selected_dev_id.clone();
-                    self.apply_user_master_vol(dev_snap.as_deref(), raw_v);
+                // Keep Master unchanged on empty clear to avoid accidental jump to 100%.
+                if !is_empty {
+                    if let Some(raw_v) = parse_bounded_u32(&ed.text, 0, 100) {
+                        let dev_snap = self.selected_dev_id.clone();
+                        self.apply_user_master_vol(dev_snap.as_deref(), raw_v);
+                    }
                 }
             }
             EditTarget::SessionVol(key) => {
-                if let Some(raw_v) = parse_bounded_u32(&ed.text, 0, 100) {
+                let raw_opt = if is_empty {
+                    Some(100)
+                } else {
+                    parse_bounded_u32(&ed.text, 0, 100)
+                };
+                if let Some(raw_v) = raw_opt {
                     let vol = crate::config::clamp_volume_with_limit(raw_v, &self.cfg);
                     self.apply_session_vol_user(&key, vol);
                 }
             }
             EditTarget::AgcTargetDb => {
-                if let Some(v) = parse_signed_nonpos_db(&ed.text) {
+                let changed = if is_empty {
+                    reset_popup_cfg_field(&mut self.cfg, &EditTarget::AgcTargetDb)
+                } else if let Some(v) = parse_signed_nonpos_db(&ed.text) {
+                    let ch = self.cfg.agc_target_db != v;
                     self.cfg.agc_target_db = v;
+                    ch
+                } else {
+                    false
+                };
+                if changed {
                     if let Err(e) = save_config(&ini_path_next_to_exe(), &self.cfg) {
                         crate::config::append_log(&format!("[ERROR] save_config commit_edit target_db: {e}"));
                     }
                 }
             }
             EditTarget::AgcAttackMs => {
-                if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_TIME_MS, MAX_AGC_TIME_MS) {
+                let changed = if is_empty {
+                    reset_popup_cfg_field(&mut self.cfg, &EditTarget::AgcAttackMs)
+                } else if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_TIME_MS, MAX_AGC_TIME_MS) {
+                    let ch = self.cfg.agc_attack_ms != v;
                     self.cfg.agc_attack_ms = v;
+                    ch
+                } else {
+                    false
+                };
+                if changed {
                     if let Err(e) = save_config(&ini_path_next_to_exe(), &self.cfg) {
                         crate::config::append_log(&format!("[ERROR] save_config commit_edit attack_ms: {e}"));
                     }
                 }
             }
             EditTarget::AgcReleaseMs => {
-                if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_TIME_MS, MAX_AGC_TIME_MS) {
+                let changed = if is_empty {
+                    reset_popup_cfg_field(&mut self.cfg, &EditTarget::AgcReleaseMs)
+                } else if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_TIME_MS, MAX_AGC_TIME_MS) {
+                    let ch = self.cfg.agc_release_ms != v;
                     self.cfg.agc_release_ms = v;
+                    ch
+                } else {
+                    false
+                };
+                if changed {
                     if let Err(e) = save_config(&ini_path_next_to_exe(), &self.cfg) {
                         crate::config::append_log(&format!("[ERROR] save_config commit_edit release_ms: {e}"));
                     }
                 }
             }
             EditTarget::AgcMaxBoostDb => {
-                if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB) {
+                let changed = if is_empty {
+                    reset_popup_cfg_field(&mut self.cfg, &EditTarget::AgcMaxBoostDb)
+                } else if let Some(v) = parse_bounded_u32(&ed.text, MIN_AGC_GAIN_DB, MAX_AGC_GAIN_DB) {
+                    let ch = self.cfg.agc_max_boost_db != v;
                     self.cfg.agc_max_boost_db = v;
+                    ch
+                } else {
+                    false
+                };
+                if changed {
                     if let Err(e) = save_config(&ini_path_next_to_exe(), &self.cfg) {
                         crate::config::append_log(&format!("[ERROR] save_config commit_edit max_boost_db: {e}"));
                     }
@@ -5888,6 +5969,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
                 PostMessageW(hwnd, WM_LBUTTONUP, w, l);
                 return 0;
             }
+            WM_RBUTTONUP => {
+                PostMessageW(hwnd, WM_RBUTTONUP, w, l);
+                return 0;
+            }
             WM_DPICHANGED => {
                 if l != 0 {
                     if STATE_SUPPRESS_DPI.get() {
@@ -6603,6 +6688,85 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: *mut c_void, msg: u32, w: usize, 
             }
             0
         }
+        WM_RBUTTONUP => {
+            let x = (l as u32 & 0xFFFF) as i16 as i32;
+            let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+            let need_repaint = with_state_mut(|st| {
+                let Some(hit_kind) = st.hits.iter().find(|h| in_rect(h.rc, x, y)).map(|h| h.kind.clone()) else {
+                    if st.active_edit.is_some() {
+                        st.commit_edit();
+                        return true;
+                    }
+                    return false;
+                };
+                let same_edit = st.active_edit.as_ref().map(|e| match (&e.target, &hit_kind) {
+                    (EditTarget::MasterVol, HitKind::MasterVolInput) => true,
+                    (EditTarget::SessionVol(a), HitKind::SessionVolInput(b)) => a == b,
+                    (EditTarget::AgcTargetDb, HitKind::AgcTargetInput) => true,
+                    (EditTarget::AgcAttackMs, HitKind::AgcAttackInput) => true,
+                    (EditTarget::AgcReleaseMs, HitKind::AgcReleaseInput) => true,
+                    (EditTarget::AgcMaxBoostDb, HitKind::AgcBoostInput) => true,
+                    _ => false,
+                }).unwrap_or(false);
+                let mut repaint = false;
+                if same_edit {
+                    st.active_edit = None;
+                    repaint = true;
+                } else if st.active_edit.is_some() {
+                    st.commit_edit();
+                    repaint = true;
+                }
+                let save_if = |cfg: &AppConfig, changed: bool, tag: &str| {
+                    if changed {
+                        if let Err(e) = save_config(&ini_path_next_to_exe(), cfg) {
+                            crate::config::append_log(&format!("[ERROR] save_config rmb reset {tag}: {e}"));
+                        }
+                    }
+                };
+                match hit_kind {
+                    HitKind::AgcTargetInput | HitKind::AgcTargetSlider => {
+                        let ch = reset_popup_cfg_field(&mut st.cfg, &EditTarget::AgcTargetDb);
+                        save_if(&st.cfg, ch, "target_db");
+                        repaint |= ch;
+                    }
+                    HitKind::AgcAttackInput => {
+                        let ch = reset_popup_cfg_field(&mut st.cfg, &EditTarget::AgcAttackMs);
+                        save_if(&st.cfg, ch, "attack_ms");
+                        repaint |= ch;
+                    }
+                    HitKind::AgcReleaseInput => {
+                        let ch = reset_popup_cfg_field(&mut st.cfg, &EditTarget::AgcReleaseMs);
+                        save_if(&st.cfg, ch, "release_ms");
+                        repaint |= ch;
+                    }
+                    HitKind::AgcBoostInput => {
+                        let ch = reset_popup_cfg_field(&mut st.cfg, &EditTarget::AgcMaxBoostDb);
+                        save_if(&st.cfg, ch, "max_boost_db");
+                        repaint |= ch;
+                    }
+                    HitKind::AgcPreset(_) => {
+                        let ch = reset_agc_preset_to_default(&mut st.cfg);
+                        save_if(&st.cfg, ch, "preset");
+                        repaint |= ch;
+                    }
+                    HitKind::SessionVolInput(key) | HitKind::SessionSlider(key) => {
+                        let vol = crate::config::clamp_volume_with_limit(100, &st.cfg);
+                        st.apply_session_vol_user(&key, vol);
+                        repaint = true;
+                    }
+                    // Master volume intentionally unchanged on RMB reset to avoid sudden 100% blasts.
+                    HitKind::MasterVolInput | HitKind::MasterSlider => {}
+                    _ => {}
+                }
+                repaint
+            })
+            .unwrap_or(false);
+            flush_pending_win32_from_state();
+            if need_repaint {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_MOUSEWHEEL => {
             let scrolled = with_state_mut(|st| {
                 if st.active_edit.is_some() {
@@ -7174,6 +7338,29 @@ mod tests {
         assert_eq!(parse_bounded_u32("-5", 1, 60_000), Some(1));
         assert_eq!(parse_bounded_u32("2500", 1, 60_000), Some(2500));
         assert_eq!(parse_bounded_u32("", 0, 100), None);
+
+        let def = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.agc_target_db = -28;
+        cfg.agc_attack_ms = 120;
+        cfg.agc_release_ms = 1400;
+        cfg.agc_hold_ms = 900;
+        cfg.agc_return_ms = 3200;
+        cfg.agc_max_boost_db = 9;
+        assert!(reset_popup_cfg_field(&mut cfg, &EditTarget::AgcTargetDb));
+        assert_eq!(cfg.agc_target_db, def.agc_target_db);
+        assert!(!reset_popup_cfg_field(&mut cfg, &EditTarget::AgcTargetDb));
+        assert!(reset_popup_cfg_field(&mut cfg, &EditTarget::AgcAttackMs));
+        assert!(reset_popup_cfg_field(&mut cfg, &EditTarget::AgcReleaseMs));
+        assert!(reset_popup_cfg_field(&mut cfg, &EditTarget::AgcMaxBoostDb));
+        assert!(reset_agc_preset_to_default(&mut cfg));
+        assert_eq!(cfg.agc_attack_ms, def.agc_attack_ms);
+        assert_eq!(cfg.agc_release_ms, def.agc_release_ms);
+        assert_eq!(cfg.agc_hold_ms, def.agc_hold_ms);
+        assert_eq!(cfg.agc_return_ms, def.agc_return_ms);
+        assert_eq!(cfg.agc_max_boost_db, def.agc_max_boost_db);
+        assert!(!reset_agc_preset_to_default(&mut cfg));
+        assert!(!reset_popup_cfg_field(&mut cfg, &EditTarget::MasterVol));
 
         let mut ed = PopupEdit {
             target: EditTarget::AgcTargetDb,

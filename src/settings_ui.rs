@@ -36,6 +36,7 @@ const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -448,9 +449,94 @@ fn stepper_raw_text(cfg: &AppConfig, id: StepId) -> String {
     }
 }
 
+pub(crate) fn reset_stepper_to_default(cfg: &mut AppConfig, id: StepId) -> bool {
+    let def = AppConfig::default();
+    match id {
+        StepId::VolumeStep => {
+            let ch = cfg.volume_step != def.volume_step;
+            cfg.volume_step = def.volume_step;
+            ch
+        }
+        StepId::WindowWidth => {
+            let ch = cfg.window_width != def.window_width;
+            cfg.window_width = def.window_width;
+            ch
+        }
+        StepId::ScreenIndex => {
+            let ch = cfg.selected_screen_index != def.selected_screen_index;
+            cfg.selected_screen_index = def.selected_screen_index;
+            ch
+        }
+        StepId::OsdVIndent => {
+            let ch = cfg.osd_vertical_indent != def.osd_vertical_indent;
+            cfg.osd_vertical_indent = def.osd_vertical_indent;
+            ch
+        }
+        StepId::OsdHIndent => {
+            let ch = cfg.osd_horizontal_indent != def.osd_horizontal_indent;
+            cfg.osd_horizontal_indent = def.osd_horizontal_indent;
+            ch
+        }
+        StepId::OsdSec => {
+            let ch = cfg.osd_display_sec != def.osd_display_sec;
+            cfg.osd_display_sec = def.osd_display_sec;
+            ch
+        }
+        StepId::VolumeLimit => {
+            let ch = cfg.volume_limit != def.volume_limit;
+            cfg.volume_limit = def.volume_limit;
+            ch
+        }
+        StepId::AgcTargetDb => {
+            let ch = cfg.agc_target_db != def.agc_target_db;
+            cfg.agc_target_db = def.agc_target_db;
+            ch
+        }
+        StepId::AgcMaxBoostDb => {
+            let ch = cfg.agc_max_boost_db != def.agc_max_boost_db;
+            cfg.agc_max_boost_db = def.agc_max_boost_db;
+            ch
+        }
+        StepId::AgcMaxCutDb => {
+            let ch = cfg.agc_max_cut_db != def.agc_max_cut_db;
+            cfg.agc_max_cut_db = def.agc_max_cut_db;
+            ch
+        }
+        StepId::AgcAttackMs => {
+            let ch = cfg.agc_attack_ms != def.agc_attack_ms;
+            cfg.agc_attack_ms = def.agc_attack_ms;
+            ch
+        }
+        StepId::AgcReleaseMs => {
+            let ch = cfg.agc_release_ms != def.agc_release_ms;
+            cfg.agc_release_ms = def.agc_release_ms;
+            ch
+        }
+        StepId::AgcGateDb => {
+            let ch = cfg.agc_gate_db != def.agc_gate_db;
+            cfg.agc_gate_db = def.agc_gate_db;
+            ch
+        }
+        StepId::AgcHoldMs => {
+            let ch = cfg.agc_hold_ms != def.agc_hold_ms;
+            cfg.agc_hold_ms = def.agc_hold_ms;
+            ch
+        }
+        StepId::AgcReturnMs => {
+            let ch = cfg.agc_return_ms != def.agc_return_ms;
+            cfg.agc_return_ms = def.agc_return_ms;
+            ch
+        }
+    }
+}
+
 pub(crate) fn commit_stepper_text(cfg: &mut AppConfig, id: StepId, raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "-" {
+    if trimmed.is_empty() {
+        reset_stepper_to_default(cfg, id);
+        return true;
+    }
+    if trimmed == "-" {
         return false;
     }
     let Ok(val) = trimmed.parse::<i64>() else {
@@ -1276,6 +1362,172 @@ impl SettingsState {
         if let Some((sid, txt, _, _)) = self.editing_step.take() {
             let _ = commit_stepper_text(&mut self.draft, sid, &txt);
         }
+    }
+
+    fn handle_right_click(&mut self, x: i32, y: i32) -> (bool, Option<PostAction>) {
+        let Some(hit) = self.hits.iter().find(|h| in_rect(h.rc, x, y)) else {
+            if self.editing_step.is_some() {
+                self.commit_active_step();
+                return (true, None);
+            }
+            return (false, None);
+        };
+        let act = hit.action.clone();
+        let same_step = matches!(&act, HitAction::EditStepper(sid) | HitAction::StepField(sid, _) if matches!(self.editing_step, Some((cur, _, _, _)) if cur == *sid));
+        let mut repaint = false;
+        if same_step {
+            self.editing_step = None;
+            repaint = true;
+        } else if self.editing_step.is_some() {
+            self.commit_active_step();
+            repaint = true;
+        }
+        let def = AppConfig::default();
+        let mut changed = false;
+        let mut post = None;
+        match act {
+            HitAction::StepField(id, _) | HitAction::EditStepper(id) => {
+                changed = reset_stepper_to_default(&mut self.draft, id);
+            }
+            HitAction::Toggle(id) => {
+                match id {
+                    ToggleId::LaunchAtStartup => {
+                        changed = self.launch_at_startup;
+                        self.launch_at_startup = false;
+                    }
+                    ToggleId::PopupEnabled => {
+                        changed = self.draft.popup_enabled != def.popup_enabled;
+                        self.draft.popup_enabled = def.popup_enabled;
+                    }
+                    ToggleId::AlwaysOnTop => {
+                        changed = self.draft.always_on_top != def.always_on_top;
+                        self.draft.always_on_top = def.always_on_top;
+                    }
+                    ToggleId::AutoSwitch => {
+                        changed = self.draft.auto_switch_on_device_select != def.auto_switch_on_device_select;
+                        self.draft.auto_switch_on_device_select = def.auto_switch_on_device_select;
+                    }
+                    ToggleId::DeviceAtBottom => {
+                        changed = self.draft.device_view_at_bottom != def.device_view_at_bottom;
+                        self.draft.device_view_at_bottom = def.device_view_at_bottom;
+                    }
+                    ToggleId::DeviceIconTray => {
+                        changed = self.draft.display_device_icon_at_tray != def.display_device_icon_at_tray;
+                        self.draft.display_device_icon_at_tray = def.display_device_icon_at_tray;
+                    }
+                    ToggleId::RememberPos => {
+                        changed = self.draft.remember_last_position != def.remember_last_position;
+                        self.draft.remember_last_position = def.remember_last_position;
+                    }
+                    ToggleId::OsdEnabled => {
+                        changed = self.draft.osd_enabled != def.osd_enabled;
+                        self.draft.osd_enabled = def.osd_enabled;
+                    }
+                    ToggleId::OsdReactAll => {
+                        changed = self.draft.osd_react_all != def.osd_react_all;
+                        self.draft.osd_react_all = def.osd_react_all;
+                    }
+                    ToggleId::VolumeLimitOn => {
+                        changed = self.draft.volume_limit_enabled != def.volume_limit_enabled;
+                        self.draft.volume_limit_enabled = def.volume_limit_enabled;
+                    }
+                    ToggleId::SyncAppVolume => {
+                        changed = self.draft.sync_app_volume != def.sync_app_volume;
+                        self.draft.sync_app_volume = def.sync_app_volume;
+                    }
+                    ToggleId::PreventBalance => {
+                        changed = self.draft.prevent_balance_reset != def.prevent_balance_reset;
+                        self.draft.prevent_balance_reset = def.prevent_balance_reset;
+                    }
+                    ToggleId::SyncMicExternal => {
+                        changed = self.draft.sync_mic_on_external_switch != def.sync_mic_on_external_switch;
+                        self.draft.sync_mic_on_external_switch = def.sync_mic_on_external_switch;
+                    }
+                }
+            }
+            HitAction::CycleEnum(id) => match id {
+                EnumId::ThemeMode => {
+                    if self.draft.theme_mode != def.theme_mode {
+                        self.draft.theme_mode = def.theme_mode;
+                        let dark_now = effective_is_dark(self.draft.theme_mode);
+                        self.cached_palette = Palette::for_mode(dark_now);
+                        changed = true;
+                        post = Some(PostAction::ApplyThemeFrame(dark_now));
+                    }
+                }
+                EnumId::Language => {
+                    if self.draft.language != def.language {
+                        self.draft.language = def.language;
+                        let title = if self.draft.language == AppLang::En {
+                            "volumey-rs Settings"
+                        } else {
+                            "volumey-rs - Настройки"
+                        };
+                        changed = true;
+                        post = Some(PostAction::SetTitle(title));
+                    }
+                }
+                EnumId::OsdPosition => {
+                    if self.draft.osd_position != def.osd_position {
+                        self.draft.osd_position = def.osd_position;
+                        changed = true;
+                    }
+                }
+            },
+            HitAction::CaptureHotkey(slot) | HitAction::ClearHotkey(slot) => {
+                if self.recording.as_ref() == Some(&slot) {
+                    self.recording = None;
+                    repaint = true;
+                }
+                if !self.get_slot_str(&slot).is_empty() {
+                    self.set_slot_str(slot, String::new());
+                    changed = true;
+                }
+            }
+            HitAction::FocusText(field) => {
+                if self.focused_text.as_ref() == Some(&field) {
+                    self.focused_text = None;
+                    self.text_sel_all = false;
+                    repaint = true;
+                }
+                let target = match field {
+                    TextField::SystemSoundsName => &mut self.draft.system_sounds_name,
+                    TextField::MusicAppName => &mut self.draft.music_app_name,
+                };
+                if !target.is_empty() {
+                    target.clear();
+                    changed = true;
+                }
+            }
+            HitAction::PickDeviceIcon(i) => {
+                if let Some(dev) = self.devices.get(i) {
+                    let dev_id = dev.id.clone();
+                    if !self.draft.get_device_icon_spec(&dev_id).eq_ignore_ascii_case("auto") {
+                        self.draft.set_device_icon_spec(&dev_id, "auto".to_string());
+                        self.clear_dev_icon_previews();
+                        changed = true;
+                    }
+                }
+            }
+            HitAction::PickDeviceMic { output_id, .. } => {
+                if self.draft.get_device_mic(&output_id).is_some() {
+                    self.draft.set_device_mic(&output_id, String::new(), String::new(), String::new());
+                    changed = true;
+                }
+            }
+            HitAction::ResetWindowHeightAuto => {
+                if self.draft.window_height.is_some() {
+                    self.draft.window_height = None;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            self.apply_feedback_until = 0;
+            repaint = true;
+        }
+        (repaint, post)
     }
 
     fn ensure_hotkey_counts(&mut self) {
@@ -2881,6 +3133,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
                 PostMessageW(hwnd, WM_LBUTTONUP, w, l);
                 return 0;
             }
+            WM_RBUTTONUP => {
+                PostMessageW(hwnd, WM_RBUTTONUP, w, l);
+                return 0;
+            }
             WM_TIMER => {
                 if w == TIMER_APP_HINT || w == TIMER_APPLY_FEEDBACK {
                     SetTimer(hwnd, w, 50, ptr::null_mut());
@@ -3579,6 +3835,38 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: *mut c_void, msg: u32, w: usiz
             }
             0
         }
+        WM_RBUTTONUP => {
+            let x = (l as u32 & 0xFFFF) as i16 as i32;
+            let y = ((l as u32 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some((repaint, post_act)) = with_settings_mut(|st| st.handle_right_click(x, y)) {
+                if let Some(pa) = post_act {
+                    match pa {
+                        PostAction::ApplyThemeFrame(dark) => {
+                            let need = with_settings_mut(|st| {
+                                if st.last_dwm_dark != Some(dark) {
+                                    st.last_dwm_dark = Some(dark);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                            if need {
+                                apply_dwm_frame(hwnd, dark);
+                            }
+                        }
+                        PostAction::SetTitle(title) => {
+                            SetWindowTextW(hwnd, wide(title).as_ptr());
+                        }
+                        _ => {}
+                    }
+                }
+                if repaint {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_MOUSEWHEEL => {
             let scrolled = with_settings_mut(|st| {
                 if st.editing_step.is_some() {
@@ -3898,10 +4186,73 @@ mod tests {
         assert_eq!(cfg.agc_hold_ms, 900);
         assert!(commit_stepper_text(&mut cfg, StepId::AgcReturnMs, "3000"));
         assert_eq!(cfg.agc_return_ms, 3000);
-        assert!(!commit_stepper_text(&mut cfg, StepId::AgcTargetDb, ""));
+        // Empty input resets that parameter back to AppConfig::default().
+        let def = AppConfig::default();
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcTargetDb, ""));
+        assert_eq!(cfg.agc_target_db, def.agc_target_db);
+        assert!(commit_stepper_text(&mut cfg, StepId::AgcReturnMs, "   "));
+        assert_eq!(cfg.agc_return_ms, def.agc_return_ms);
         assert!(!commit_stepper_text(&mut cfg, StepId::AgcTargetDb, "-"));
         assert!(!commit_stepper_text(&mut cfg, StepId::VolumeStep, "abc"));
         assert_eq!(cfg.volume_step, 45);
+    }
+
+    #[test]
+    fn reset_stepper_to_default_restores_all_fields() {
+        let def = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.volume_step = 15;
+        cfg.window_width = 720;
+        cfg.selected_screen_index = 2;
+        cfg.osd_vertical_indent = 80;
+        cfg.osd_horizontal_indent = 64;
+        cfg.osd_display_sec = 9;
+        cfg.volume_limit = 55;
+        cfg.agc_target_db = -30;
+        cfg.agc_max_boost_db = 12;
+        cfg.agc_max_cut_db = 10;
+        cfg.agc_attack_ms = 120;
+        cfg.agc_release_ms = 1200;
+        cfg.agc_gate_db = -70;
+        cfg.agc_hold_ms = 800;
+        cfg.agc_return_ms = 2500;
+
+        for id in [
+            StepId::VolumeStep,
+            StepId::WindowWidth,
+            StepId::ScreenIndex,
+            StepId::OsdVIndent,
+            StepId::OsdHIndent,
+            StepId::OsdSec,
+            StepId::VolumeLimit,
+            StepId::AgcTargetDb,
+            StepId::AgcMaxBoostDb,
+            StepId::AgcMaxCutDb,
+            StepId::AgcAttackMs,
+            StepId::AgcReleaseMs,
+            StepId::AgcGateDb,
+            StepId::AgcHoldMs,
+            StepId::AgcReturnMs,
+        ] {
+            assert!(reset_stepper_to_default(&mut cfg, id));
+            assert!(!reset_stepper_to_default(&mut cfg, id));
+        }
+
+        assert_eq!(cfg.volume_step, def.volume_step);
+        assert_eq!(cfg.window_width, def.window_width);
+        assert_eq!(cfg.selected_screen_index, def.selected_screen_index);
+        assert_eq!(cfg.osd_vertical_indent, def.osd_vertical_indent);
+        assert_eq!(cfg.osd_horizontal_indent, def.osd_horizontal_indent);
+        assert_eq!(cfg.osd_display_sec, def.osd_display_sec);
+        assert_eq!(cfg.volume_limit, def.volume_limit);
+        assert_eq!(cfg.agc_target_db, def.agc_target_db);
+        assert_eq!(cfg.agc_max_boost_db, def.agc_max_boost_db);
+        assert_eq!(cfg.agc_max_cut_db, def.agc_max_cut_db);
+        assert_eq!(cfg.agc_attack_ms, def.agc_attack_ms);
+        assert_eq!(cfg.agc_release_ms, def.agc_release_ms);
+        assert_eq!(cfg.agc_gate_db, def.agc_gate_db);
+        assert_eq!(cfg.agc_hold_ms, def.agc_hold_ms);
+        assert_eq!(cfg.agc_return_ms, def.agc_return_ms);
     }
 
     #[test]
